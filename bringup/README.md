@@ -1,0 +1,33 @@
+# bringup tools
+
+PowerShell tools for the build → run → diagnose loop on per-game bring-up hosts. They
+expect the workspace layout: this repo next to the game repos (`mgs-peace-walker\`,
+`kh-bbs\`) and a local, git-ignored `extracted\<Game>\` folder with the game data.
+The workspace root is the folder above `psp-native-runtime`.
+
+Call them through the workspace-root launcher `psp.ps1`:
+
+| Command | Script |
+|---|---|
+| `.\psp.ps1 -Game pw -Stage regen\|build\|run\|all [-Trace] [-Env @{..}] [-DryRun]` | `stage.ps1` |
+| `.\psp.ps1 session -Game pw` | `session.ps1` |
+| `.\psp.ps1 stop -Game pw` / `-Log <file>` | `stop.ps1` |
+| `.\psp.ps1 hle <NID or name>` | `hle.ps1` |
+| `.\psp.ps1 coverage -Game pw` | `coverage.ps1` |
+| `.\psp.ps1 help` | examples for all of them |
+
+The launcher is just:
+```powershell
+$bringup = Join-Path $PSScriptRoot 'psp-native-runtime\bringup'
+# first arg session|stop|hle|coverage -> that script, otherwise stage.ps1
+```
+
+Rules for changes:
+- Full tool output goes to `logs\<game>\`; the console gets a short summary. Keep it that way:
+  these are driven by a local model with a small context.
+- Plain cmdlets, hashtables and arrays only. The work PC runs PowerShell in Constrained Language
+  Mode (no `[pscustomobject]`, no .NET types, no `[Math]::`/`[IO.Path]::` calls).
+- Never hard-code a drive letter. Paths come from `$PSScriptRoot`.
+- The NID name lookup reads `references\gow-psp-recomp\re\out\psp_nids_ppsspp.json` at run time
+  (GPL repo: read, never copied here), then `configs\nids.csv`.
+- Adding a game: add it to `$games` in `stage.ps1` and `$PspGames` in `common.ps1`.

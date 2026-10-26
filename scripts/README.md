@@ -1,4 +1,4 @@
-> **Not used (noted 2026-10-26).** These scripts expect a `games\<id>\game.json` setup and the generic `bringup` profile, which was never set up. The working pipeline is `psp.ps1` in the workspace root; see `STATUS.md`.
+> **Not used (noted 2026-10-26).** These scripts expect a `games\<id>\game.json` setup and the generic `bringup` profile, which was never set up. The working pipeline is `bringup\` (run it as `.\psp.ps1` from the workspace root); see `bringup\README.md`. (The `bringup` CMake profile named above is a different thing.)
 
 # PSP game pipeline
 
