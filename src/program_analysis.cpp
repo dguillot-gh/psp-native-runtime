@@ -284,6 +284,30 @@ void collect_relocated_data_code_pointers(const Elf32Image &elf,
             add_seed(seeds, ranges, memory.load32(start + offset), "relocated_data_code_pointer");
         }
     }
+    // A fixed ELF has no relocations, and SNC links .cplinit (static initializers),
+    // .rodata (vtables) and .data into the executable segment, so neither the loop
+    // above nor the R_MIPS_32 pass sees them (BBS: all 99 .cplinit entries unlifted).
+    // Scan the non-executable data sections instead, and only accept words that land
+    // in an executable section, so J opcodes in .text are never read as pointers.
+    if (elf.is_psp_prx()) return;
+    constexpr std::uint32_t kAlloc = 0x2u, kExec = 0x4u, kProgbits = 1u;
+    std::vector<ExecutableRange> code_sections;
+    for (const auto &section : elf.sections()) {
+        if ((section.flags & kExec) == 0u || section.size == 0u) continue;
+        const std::uint32_t start = elf.section_runtime_address(section, load_base);
+        code_sections.push_back({start, start + section.size});
+    }
+    std::sort(code_sections.begin(), code_sections.end(), [](const auto &a, const auto &b) { return a.start < b.start; });
+    for (const auto &section : elf.sections()) {
+        if (section.type != kProgbits || (section.flags & kAlloc) == 0u || (section.flags & kExec) != 0u) continue;
+        const std::uint32_t start = elf.section_runtime_address(section, load_base);
+        if (!is_executable_address(ranges, start & ~3u)) continue;
+        for (std::uint32_t offset = 0u; offset + 4u <= section.size; offset += 4u) {
+            const std::uint32_t value = memory.load32(start + offset);
+            if (!is_executable_address(code_sections, value)) continue;
+            add_seed(seeds, ranges, value, "fixed_elf_data_code_pointer");
+        }
+    }
 }
 
 std::map<std::uint32_t, std::string> collect_initial_seeds(const Elf32Image &elf,
