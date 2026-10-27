@@ -60,6 +60,7 @@ NidRegistry::NidRegistry() {
     add("Kernel_Library", 0xBEA46419u, "sceKernelLockLwMutex");
     add("Kernel_Library", 0x15B6446Bu, "sceKernelUnlockLwMutex");
     add("Kernel_Library", 0xDC692EE3u, "sceKernelTryLockLwMutex");
+    add("Kernel_Library", 0x1FC64E09u, "sceKernelLockLwMutexCB");
     add("ThreadManForUser", 0xEDBA5844u, "sceKernelDeleteCallback");
     add("ThreadManForUser", 0xD6DA4BA1u, "sceKernelCreateSema");
     add("ThreadManForUser", 0x28B6489Cu, "sceKernelDeleteSema");

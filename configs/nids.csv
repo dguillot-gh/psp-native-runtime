@@ -65,3 +65,4 @@ ThreadManForUser,0x812346E4,sceKernelClearEventFlag
 ThreadManForUser,0x402FCF22,sceKernelWaitEventFlag
 ThreadManForUser,0x328C546A,sceKernelWaitEventFlagCB
 ThreadManForUser,0x30FD48F0,sceKernelPollEventFlag
+Kernel_Library,0x1FC64E09,sceKernelLockLwMutexCB
