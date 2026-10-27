@@ -41,18 +41,16 @@ $history = Join-Path $g.Logs 'history.tsv'
 if (Test-Path -LiteralPath $history) { Get-Content -LiteralPath $history | Select-Object -Skip 1 | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" } }
 else { Write-Host '  none yet' }
 
-Write-Host "`n## Git"
+# Git stays one line per repo on purpose: it's bookkeeping, and a long file list
+# pulls the agent into committing before doing the actual work.
+Write-Host "`n## Git (info only; commit after a step's work, not first)"
 foreach ($repo in @($g.Dir, $PspRuntime)) {
     $safe = "safe.directory=$($repo -replace '\\', '/')"
     $name = Split-Path -Leaf $repo
     if (-not (Test-Path -LiteralPath (Join-Path $repo '.git'))) { Write-Host "  $name - not a git repo"; continue }
     $changed = @(git -C $repo -c $safe status --short 2>$null)
-    $branch = git -C $repo -c $safe rev-parse --abbrev-ref HEAD 2>$null
-    $ahead = git -C $repo -c $safe rev-list --count '@{u}..HEAD' 2>$null
-    $push = if ($LASTEXITCODE -ne 0) { 'no upstream yet (not pushed)' } elseif ($ahead -ne '0') { "$ahead commit(s) not pushed" } else { 'pushed' }
-    Write-Host "  $name [$branch] $($changed.Count) uncommitted file(s), $push"
-    $changed | Select-Object -First 8 | ForEach-Object { Write-Host "      $_" }
-    git -C $repo -c $safe log --oneline -3 2>$null | ForEach-Object { Write-Host "      $_" }
+    $last = git -C $repo -c $safe log --oneline -1 2>$null
+    Write-Host "  $name - $($changed.Count) uncommitted file(s); last commit: $last"
 }
 
 Write-Host "`n## Tools"
