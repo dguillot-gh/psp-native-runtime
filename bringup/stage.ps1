@@ -225,6 +225,10 @@ function Invoke-Run {
             $pc = if ($last -match 'at (0x[0-9A-Fa-f]{8})') { $Matches[1] } else { '<pc>' }
             Say "  kind: UNLIFTED CODE at $pc - a codegen/seed gap, not a deadlock and not an HLE."
             Say "        Next: .\psp.ps1 lifted $pc -Game $Game  (then fix codegen, regen, rebuild)"
+        } elseif ($last -match 'Dispatch limit reached') {
+            Say '  kind: BUDGET USED - not proof of a main loop. Often a spin-wait: sleep, poll a flag,'
+            Say '        repeat, waiting for a thread or IO that never finishes. Rerun with -Trace and'
+            Say '        check which thread should set the flag (thread create/start/wait lines).'
         } elseif ($last -match 'Unsupported Allegrex instruction') {
             Say '  kind: UNSUPPORTED INSTRUCTION - decoder/lowering gap in psp-native-runtime, not an HLE.'
         }
