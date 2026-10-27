@@ -65,6 +65,12 @@ NidRegistry::NidRegistry() {
     add("ThreadManForUser", 0x28B6489Cu, "sceKernelDeleteSema");
     add("ThreadManForUser", 0x3F53E640u, "sceKernelSignalSema");
     add("ThreadManForUser", 0x4E3A1105u, "sceKernelWaitSema");
+    add("ThreadManForUser", 0xB7D098C6u, "sceKernelCreateMutex");
+    add("ThreadManForUser", 0xB011B11Fu, "sceKernelLockMutex");
+    add("ThreadManForUser", 0x0DDCD2C9u, "sceKernelTryLockMutex");
+    add("ThreadManForUser", 0x5BF4DD27u, "sceKernelLockMutexCB");
+    add("ThreadManForUser", 0x6B30100Fu, "sceKernelUnlockMutex");
+    add("ThreadManForUser", 0xF8170FBEu, "sceKernelDeleteMutex");
     add("ThreadManForUser", 0x7C0DC2A0u, "sceKernelCreateMsgPipe");
     add("ThreadManForUser", 0xF0B7DA1Cu, "sceKernelDeleteMsgPipe");
     add("ThreadManForUser", 0x876DBFADu, "sceKernelSendMsgPipe");
@@ -134,10 +140,13 @@ NidRegistry::NidRegistry() {
     add("LoadExecForUser", 0x4AC57943u, "sceKernelRegisterExitCallback");
     add("sceUtility", 0xA5DA2406u, "sceUtilityGetSystemParamInt");
     add("sceImpose", 0x36AA6E91u, "sceImposeSetLanguageMode");
+    add("sceImpose", 0x24FD7BCFu, "sceImposeGetLanguageMode");
     add("sceRtc", 0xE7C27D1Bu, "sceRtcGetCurrentClockLocalTime");
     add("sceOpenPSID", 0xC69BEBCEu, "sceOpenPSIDGetOpenPSID");
     add("sceDisplay", 0x210EAB3Au, "sceDisplayGetAccumulatedHcount");
     add("sceUtility", 0x2A2B3DE0u, "sceUtilityLoadModule");
+    add("scePower", 0x04B7766Eu, "scePowerRegisterCallback");
+    add("scePower", 0x87440F5Eu, "scePowerIsPowerOnline");
 }
 
 void NidRegistry::add(std::string library, std::uint32_t nid, std::string name) {
