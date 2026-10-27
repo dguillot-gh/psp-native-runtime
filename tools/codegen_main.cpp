@@ -1098,8 +1098,15 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         }
                         // Otherwise run the callee inline and resume locally only
                         // if it came back to our return address.
+                        // Same guard as emit_target(): only call a unit directly when
+                        // the target is a generated entry. A target in a bucket that
+                        // was never emitted (BBS calls into units 113-115, past the
+                        // corpus) would otherwise name an undeclared recomp_unit_NNNN;
+                        // those fall back to the runtime's per-PC lookup instead.
                         const bool direct_unit = function.unit_span_bytes != 0u &&
-                            target >= function.executable_base;
+                            target >= function.executable_base &&
+                            function.direct_entry_ids != nullptr &&
+                            function.direct_entry_ids->contains(target);
                         const std::uint32_t target_unit = direct_unit
                             ? (target - function.executable_base) / function.unit_span_bytes : 0u;
                         if (!direct_unit)
