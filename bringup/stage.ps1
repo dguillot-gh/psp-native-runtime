@@ -71,6 +71,9 @@ $History = Join-Path $LogDir 'history.tsv'
 # Plain cmdlets and arrays only: the work PC runs PowerShell in Constrained
 # Language Mode, which blocks .NET types and static method calls.
 $script:SummaryLines = @()
+# Logs this invocation wrote; each gets a final "# stage done" line so watch.ps1
+# knows the stage is over (even when it failed).
+$script:StageLogs = @()
 
 function Say([string] $Text) {
     Write-Host $Text
@@ -92,6 +95,7 @@ function Invoke-Logged([string] $LogFile, [string] $File, [string[]] $Arguments)
     $line = "& `"$File`" $($Arguments -join ' ')"
     if ($DryRun) { Say "  would run: $line"; Say "  log: $LogFile"; return 0 }
     Set-Content -LiteralPath $LogFile -Value "# $line`n# started $(Get-Date -Format o)" -Encoding UTF8
+    if ($script:StageLogs -notcontains $LogFile) { $script:StageLogs += $LogFile }
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     & $File @Arguments *>> $LogFile
@@ -228,6 +232,14 @@ function Invoke-Run {
 # --- Main -------------------------------------------------------------------
 Say "# $($g.Name) - $Stage - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
 Say "workspace: $Root"
+if (-not $DryRun) { Say "live output: .\psp.ps1 watch -Game $Game (in another terminal)" }
+
+# Ends each log written so far with the marker watch.ps1 waits for.
+function Close-StageLogs {
+    foreach ($l in $script:StageLogs) { Add-Content -LiteralPath $l -Value '# stage done' -Encoding UTF8 }
+    $script:StageLogs = @()
+}
+
 $exit = 0
 try {
     if ($Stage -eq 'regen') { $exit = Invoke-Regen }
@@ -235,11 +247,14 @@ try {
     if ($Stage -eq 'run') { $exit = Invoke-Run }
     if ($Stage -eq 'all') {
         $exit = Invoke-Build
+        Close-StageLogs
         if ($exit -eq 0) { $exit = Invoke-Run }
     }
 } catch {
     Say "ERROR: $($_.Exception.Message)"
     $exit = 1
+} finally {
+    Close-StageLogs
 }
 if (-not $DryRun) { Set-Content -LiteralPath $Summary -Value $script:SummaryLines -Encoding UTF8 }
 Write-Host "summary: $Summary"
