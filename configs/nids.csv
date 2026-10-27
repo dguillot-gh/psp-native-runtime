@@ -23,6 +23,9 @@ IoFileMgrForUser,0xB293727F,sceIoChangeAsyncPriority
 IoFileMgrForUser,0xB29DDF9C,sceIoDopen
 IoFileMgrForUser,0xE3EB004C,sceIoDread
 IoFileMgrForUser,0xEB092469,sceIoDclose
+IoFileMgrForUser,0xE23EEC33,sceIoWaitAsync
+IoFileMgrForUser,0x35DBD746,sceIoWaitAsyncCB
+IoFileMgrForUser,0x3251EA56,sceIoPollAsync
 ThreadManForUser,0x278C0DF5,sceKernelWaitThreadEnd
 ThreadManForUser,0x68DA9E36,sceKernelDelayThreadCB
 ThreadManForUser,0xE81CAF8F,sceKernelCreateCallback

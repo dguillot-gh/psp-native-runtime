@@ -27,6 +27,9 @@ NidRegistry::NidRegistry() {
     add("IoFileMgrForUser", 0xB29DDF9Cu, "sceIoDopen");
     add("IoFileMgrForUser", 0xE3EB004Cu, "sceIoDread");
     add("IoFileMgrForUser", 0xEB092469u, "sceIoDclose");
+    add("IoFileMgrForUser", 0xE23EEC33u, "sceIoWaitAsync");
+    add("IoFileMgrForUser", 0x35DBD746u, "sceIoWaitAsyncCB");
+    add("IoFileMgrForUser", 0x3251EA56u, "sceIoPollAsync");
 
     // Common user-mode imports used by the currently covered PSP profiles.
     add("SysMemUserForUser", 0xA291F107u, "sceKernelMaxFreeMemSize");
