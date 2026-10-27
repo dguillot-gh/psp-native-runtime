@@ -207,9 +207,9 @@ function Invoke-Run {
     $note = "log=$(Split-Path -Leaf $log)"
     if (-not $DryRun) {
         $meaning = switch ($code) {
-            0 { 'runtime stop (bad guest access / deadlock / budget used) - NOT a missing HLE' }
+            0 { 'runtime stop (deadlock or dispatch budget used) - NOT a missing HLE' }
             3 { 'missing HLE import - implement the handler named below' }
-            1 { 'exception during bring-up' }
+            1 { 'exception: guest bad memory access (see STOP line) or a host error' }
             default { 'unexpected exit code' }
         }
         Say "  exit $code = $meaning"
