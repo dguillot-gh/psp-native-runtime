@@ -220,6 +220,14 @@ function Invoke-Run {
         $stops = Select-String -LiteralPath $log -Pattern 'Missing HLE import|bring-up failed|Runtime stopped|deadlock|outside PSP RAM' |
             Select-Object -Last 3 | ForEach-Object { $_.Line.Trim() }
         foreach ($s in $stops) { Say "  STOP: $s" }
+        $last = "$(@($stops)[-1])"
+        if ($last -match 'invalid internal function entry|no generated entry|unregistered entry') {
+            $pc = if ($last -match 'at (0x[0-9A-Fa-f]{8})') { $Matches[1] } else { '<pc>' }
+            Say "  kind: UNLIFTED CODE at $pc - a codegen/seed gap, not a deadlock and not an HLE."
+            Say "        Next: .\psp.ps1 lifted $pc -Game $Game  (then fix codegen, regen, rebuild)"
+        } elseif ($last -match 'Unsupported Allegrex instruction') {
+            Say '  kind: UNSUPPORTED INSTRUCTION - decoder/lowering gap in psp-native-runtime, not an HLE.'
+        }
         if ($stops) { $note = @($stops)[-1] }
         Say '  last 12 lines:'
         Get-Content -LiteralPath $log -Tail 12 | ForEach-Object { Say "    $_" }
