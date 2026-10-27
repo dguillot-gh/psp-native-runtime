@@ -34,6 +34,7 @@ NidRegistry::NidRegistry() {
     // Common user-mode imports used by the currently covered PSP profiles.
     add("SysMemUserForUser", 0xA291F107u, "sceKernelMaxFreeMemSize");
     add("SysMemUserForUser", 0x7591C7DBu, "sceKernelSetCompiledSdkVersion");
+    add("SysMemUserForUser", 0x35669D4Cu, "sceKernelSetCompiledSdkVersion600_602");
     add("SysMemUserForUser", 0xF77D77CBu, "sceKernelSetCompilerVersion");
     add("SysMemUserForUser", 0x237DBD4Fu, "sceKernelAllocPartitionMemory");
     add("SysMemUserForUser", 0xB6D61D02u, "sceKernelFreePartitionMemory");
