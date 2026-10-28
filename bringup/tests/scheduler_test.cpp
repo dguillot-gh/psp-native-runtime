@@ -1,0 +1,245 @@
+// Host-side test of a game's ThreadManager (no game code, no ISO).
+//
+// Fake guest threads are tiny state machines registered as "recompiled
+// functions"; they call the real HLEs through import wrappers that work like
+// the generated ones (generated_registry.cpp: return to ra unless the HLE
+// switched threads). Each scenario reproduces a scheduling pattern seen in a
+// real run and checks that every thread still makes progress.
+//
+// Build (any C++20 compiler; on the work PC the drive's llvm-mingw clang):
+//   clang++ -std=c++20 -O1 -DGAME_NS=peace_walker -I psp-native-runtime/include
+//     -I mgs-peace-walker/host psp-native-runtime/bringup/tests/scheduler_test.cpp
+//     mgs-peace-walker/host/thread_manager.cpp psp-native-runtime/src/*.cpp -o scheduler_test.exe
+// (BBS: -DGAME_NS=bbs and kh-bbs/host. Add -static with llvm-mingw so the exe
+// finds its runtime.) At home, from a "Developer PowerShell for VS":
+//   cl /std:c++20 /EHsc /O1 /DGAME_NS=peace_walker /I psp-native-runtime\include
+//     /I mgs-peace-walker\host psp-native-runtime\bringup\tests\scheduler_test.cpp
+//     mgs-peace-walker\host\thread_manager.cpp psp-native-runtime\src\*.cpp /Fe:scheduler_test.exe
+// Exit code 0 = all scenarios passed. Run it after any thread_manager change.
+//
+// Checked 2026-10-28 (work PC, clang): the 10/28 S2b scheduler fails scenario
+// 1 exactly like the game (Main 0 frames, draw/Stream 333k loops, dispatch
+// limit) and scenario 3; the S2c scheduler passes all three, PW and BBS.
+
+#include "thread_manager.hpp"
+
+#include "psprecomp/runtime.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+
+#ifndef GAME_NS
+#error "build with -DGAME_NS=peace_walker or -DGAME_NS=bbs"
+#endif
+
+using psprecomp::AllegrexContext;
+using psprecomp::Runtime;
+
+namespace {
+
+constexpr std::uint32_t kStubBase = 0x08A00000u;  // import wrappers
+constexpr std::uint32_t kCodeBase = 0x08B00000u;  // fake guest code
+constexpr std::uint32_t kDataBase = 0x08C00000u;  // strings
+
+struct Import { const char *library; std::uint32_t nid; };
+std::map<std::uint32_t, Import> g_imports;
+std::map<std::uint32_t, std::function<void(AllegrexContext &)>> g_code;
+Runtime *g_rt{};
+
+// Same shape as generated_registry.cpp's import_N wrappers.
+void import_wrapper(Runtime &rt, AllegrexContext &ctx) {
+    const auto token = psprecomp::capture_runtime_execution_context();
+    const std::uint32_t import_pc = ctx.pc;
+    const std::uint32_t return_address = ctx.gpr[31];
+    const Import &imp = g_imports.at(import_pc);
+    rt.invoke_import(imp.library, imp.nid, ctx);
+    if (!rt.stopped() && psprecomp::runtime_execution_context_matches(token) && ctx.pc == import_pc)
+        ctx.pc = return_address;
+}
+
+void code_trampoline(Runtime &, AllegrexContext &ctx) { g_code.at(ctx.pc)(ctx); }
+
+std::uint32_t g_next_stub = kStubBase;
+std::uint32_t stub(const char *library, std::uint32_t nid) {
+    for (const auto &[pc, imp] : g_imports)
+        if (imp.nid == nid && std::strcmp(imp.library, library) == 0) return pc;
+    const std::uint32_t pc = g_next_stub;
+    g_next_stub += 8u;
+    g_imports[pc] = Import{library, nid};
+    g_rt->register_function(pc, &import_wrapper, std::string(library) + "_stub");
+    return pc;
+}
+
+std::uint32_t g_next_code = kCodeBase;
+// One guest "basic block": runs fn, which ends by calling an import or jumping.
+std::uint32_t block(std::function<void(AllegrexContext &)> fn) {
+    const std::uint32_t pc = g_next_code;
+    g_next_code += 4u;
+    g_code[pc] = std::move(fn);
+    g_rt->register_function(pc, &code_trampoline, "test_block");
+    return pc;
+}
+
+void call(AllegrexContext &ctx, std::uint32_t stub_pc, std::uint32_t return_pc,
+          std::uint32_t a0 = 0, std::uint32_t a1 = 0, std::uint32_t a2 = 0, std::uint32_t a3 = 0) {
+    ctx.set_gpr(4u, a0); ctx.set_gpr(5u, a1); ctx.set_gpr(6u, a2); ctx.set_gpr(7u, a3);
+    ctx.set_gpr(31u, return_pc);
+    ctx.pc = stub_pc;
+}
+
+std::uint32_t g_next_string = kDataBase;
+std::uint32_t guest_string(const char *text) {
+    const std::uint32_t at = g_next_string;
+    const std::size_t n = std::strlen(text) + 1u;
+    for (std::size_t i = 0; i < n; ++i) g_rt->memory().store8(at + static_cast<std::uint32_t>(i), static_cast<std::uint8_t>(text[i]));
+    g_next_string += static_cast<std::uint32_t>((n + 15u) & ~15u);
+    return at;
+}
+
+constexpr std::uint32_t kCreateThread = 0x446D8DE6u, kStartThread = 0xF475845Du,
+    kSleep = 0x9ACE131Eu, kWakeup = 0xD59EAD2Fu, kDelay = 0xCEADEB47u,
+    kCreateSema = 0xD6DA4BA1u, kSignalSema = 0x3F53E640u, kWaitSemaCB = 0x6D212BACu,
+    kVblank = 0x984C27E7u;
+
+struct Result { std::string stop; bool ok; };
+
+// Runs one scenario on a fresh runtime. build() wires the guest code and
+// returns module_start's entry; check() inspects the counters afterwards.
+bool run_scenario(const char *name, const std::function<std::uint32_t()> &build,
+                  const std::function<bool(const std::string &)> &check) {
+    Runtime rt;
+    g_rt = &rt;
+    g_imports.clear(); g_code.clear();
+    g_next_stub = kStubBase; g_next_code = kCodeBase; g_next_string = kDataBase;
+    GAME_NS::ThreadManager tm;
+    tm.initialize(rt, 0x09FFFF00u);
+    tm.install_hles(rt);
+    rt.register_hle("Test", 1u, [](Runtime &r, AllegrexContext &) { r.stop("test done"); });
+    const std::uint32_t entry = build();
+    rt.run(entry, 2'000'000u);
+    const std::string stop = rt.stopped() ? rt.stop_reason() : std::string("(no stop)");
+    const bool ok = check(stop);
+    std::printf("[%s] %s  stop: %s\n", ok ? "PASS" : "FAIL", name, stop.c_str());
+    return ok;
+}
+
+// --- Scenario 1: the S2b pattern. module_start starts Main (48). Main starts
+// draw (24), which sleeps until woken, and Stream (36), which delays forever.
+// Main works, wakes draw every 10 frames and waits for vblank. Old scheduler:
+// draw and Stream took turns and Main never ran again.
+int s1_main_frames, s1_draw_wakes, s1_stream_loops;
+
+std::uint32_t build_s1() {
+    s1_main_frames = s1_draw_wakes = s1_stream_loops = 0;
+    static std::int32_t draw_uid, stream_uid;
+    // draw thread: loop { SleepThread; ++wakes }
+    const std::uint32_t draw_loop = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kSleep), draw_loop + 4u); });
+    block([=](AllegrexContext &c) { ++s1_draw_wakes; c.pc = draw_loop; });
+    // Stream thread: loop { DelayThread(16666); ++loops }
+    const std::uint32_t stream_loop = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kDelay), stream_loop + 4u, 16666u); });
+    block([=](AllegrexContext &c) { ++s1_stream_loops; c.pc = stream_loop; });
+    // Main: create+start draw, create+start Stream, then frames.
+    const std::uint32_t main_entry = g_next_code;
+    const std::uint32_t draw_name = guest_string("draw thread"), stream_name = guest_string("Stream Thread");
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), main_entry + 4u, draw_name, draw_loop, 24u, 0x1000u); });
+    block([=](AllegrexContext &c) { draw_uid = static_cast<std::int32_t>(c.gpr[2]);
+        call(c, stub("ThreadManForUser", kStartThread), main_entry + 8u, static_cast<std::uint32_t>(draw_uid)); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), main_entry + 12u, stream_name, stream_loop, 36u, 0x1000u); });
+    block([=](AllegrexContext &c) { stream_uid = static_cast<std::int32_t>(c.gpr[2]);
+        call(c, stub("ThreadManForUser", kStartThread), main_entry + 16u, static_cast<std::uint32_t>(stream_uid)); });
+    const std::uint32_t frame = main_entry + 16u;
+    block([=](AllegrexContext &c) {   // frame: ++frames; every 10th wakes draw; 300 frames = done
+        ++s1_main_frames;
+        if (s1_main_frames >= 300) { call(c, stub("Test", 1u), frame); return; }
+        if (s1_main_frames % 10 == 0) call(c, stub("ThreadManForUser", kWakeup), frame + 4u, static_cast<std::uint32_t>(draw_uid));
+        else c.pc = frame + 4u;
+    });
+    block([=](AllegrexContext &c) { call(c, stub("sceDisplay", kVblank), frame); });
+    // module_start: create+start Main (48), then return (thread ends).
+    const std::uint32_t start = g_next_code;
+    const std::uint32_t main_name = guest_string("Main");
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), start + 4u, main_name, main_entry, 48u, 0x4000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 8u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { c.pc = 0u; c.set_gpr(31u, 0u); });   // return -> thread end
+    return start;
+}
+
+// --- Scenario 2 (review finding 1): two threads hand work back and forth
+// through semaphores and never leave the CPU idle; a higher-priority thread
+// that delays must still get to run.
+int s2_ping, s2_pong, s2_ticks;
+
+std::uint32_t build_s2() {
+    s2_ping = s2_pong = s2_ticks = 0;
+    static std::uint32_t sema_a, sema_b;
+    const std::uint32_t na = guest_string("a"), nb = guest_string("b");
+    // ticker (20): loop { DelayThread; ++ticks }
+    const std::uint32_t ticker = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kDelay), ticker + 4u, 1000u); });
+    block([=](AllegrexContext &c) { ++s2_ticks; c.pc = ticker; });
+    // pong (30): loop { WaitSemaCB(b); ++pong; SignalSema(a) }
+    const std::uint32_t pong = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kWaitSemaCB), pong + 4u, sema_b, 1u); });
+    block([=](AllegrexContext &c) { ++s2_pong; call(c, stub("ThreadManForUser", kSignalSema), pong, sema_a, 1u); });
+    // ping (30, the module_start thread's child): loop { SignalSema(b); WaitSemaCB(a); ++ping }
+    const std::uint32_t ping = g_next_code;
+    block([=](AllegrexContext &c) {
+        if (s2_ping >= 5000) { call(c, stub("Test", 1u), ping); return; }
+        call(c, stub("ThreadManForUser", kSignalSema), ping + 4u, sema_b, 1u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kWaitSemaCB), ping + 8u, sema_a, 1u); });
+    block([=](AllegrexContext &c) { ++s2_ping; c.pc = ping; });
+    // module_start: semas, then start ticker (20), pong (30), ping (30), end.
+    // (Ticker first: once ping and pong run, module_start (32) never does.)
+    const std::uint32_t start = g_next_code;
+    const std::uint32_t nt = guest_string("ticker"), npo = guest_string("pong"), npi = guest_string("ping");
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateSema), start + 4u, na, 0u, 0u, 1u); });
+    block([=](AllegrexContext &c) { sema_a = c.gpr[2]; call(c, stub("ThreadManForUser", kCreateSema), start + 8u, nb, 0u, 0u, 1u); });
+    block([=](AllegrexContext &c) { sema_b = c.gpr[2]; call(c, stub("ThreadManForUser", kCreateThread), start + 12u, nt, ticker, 20u, 0x1000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 16u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), start + 20u, npo, pong, 30u, 0x1000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 24u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), start + 28u, npi, ping, 30u, 0x1000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 32u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { c.pc = 0u; c.set_gpr(31u, 0u); });
+    return start;
+}
+
+// --- Scenario 3: a thread sleeps and nobody ever wakes it, and nothing else
+// runs: must stop with the "every thread waits" deadlock and the state dump,
+// not spin until the dispatch budget.
+std::uint32_t build_s3() {
+    const std::uint32_t lonely = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kSleep), lonely); });
+    const std::uint32_t start = g_next_code;
+    const std::uint32_t n = guest_string("lonely");
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), start + 4u, n, lonely, 20u, 0x1000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 8u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { c.pc = 0u; c.set_gpr(31u, 0u); });
+    return start;
+}
+
+} // namespace
+
+int main() {
+    int failed = 0;
+    failed += !run_scenario("S2b pattern: Main keeps running while draw sleeps and Stream delays", build_s1,
+        [](const std::string &stop) {
+            std::printf("      main frames=%d draw wakes=%d stream loops=%d\n", s1_main_frames, s1_draw_wakes, s1_stream_loops);
+            return stop == "test done" && s1_main_frames >= 300 && s1_draw_wakes >= 25 && s1_stream_loops >= 10;
+        });
+    failed += !run_scenario("busy semaphore ping-pong doesn't starve a delayed thread", build_s2,
+        [](const std::string &stop) {
+            std::printf("      ping=%d pong=%d ticks=%d\n", s2_ping, s2_pong, s2_ticks);
+            return stop == "test done" && s2_ping >= 5000 && s2_ticks >= 20;
+        });
+    failed += !run_scenario("a sleeper with no waker ends in a deadlock stop", build_s3,
+        [](const std::string &stop) { return stop.find("deadlock") != std::string::npos; });
+    std::printf("%s\n", failed == 0 ? "ALL PASSED" : "FAILURES");
+    return failed == 0 ? 0 : 1;
+}
