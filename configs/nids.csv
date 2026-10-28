@@ -29,6 +29,8 @@ IoFileMgrForUser,0xE23EEC33,sceIoWaitAsync
 IoFileMgrForUser,0x35DBD746,sceIoWaitAsyncCB
 IoFileMgrForUser,0x3251EA56,sceIoPollAsync
 ThreadManForUser,0x278C0DF5,sceKernelWaitThreadEnd
+ThreadManForUser,0x840E8133,sceKernelWaitThreadEndCB
+ThreadManForUser,0x9FA03CD3,sceKernelDeleteThread
 ThreadManForUser,0x68DA9E36,sceKernelDelayThreadCB
 ThreadManForUser,0xE81CAF8F,sceKernelCreateCallback
 ThreadManForUser,0xEDBA5844,sceKernelDeleteCallback
