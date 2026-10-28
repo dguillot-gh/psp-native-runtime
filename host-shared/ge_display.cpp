@@ -389,6 +389,10 @@ bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
             // (VCS also folds consecutive triangle-list PRIMs into one draw, a
             // speed optimization; left out here for simplicity.)
             ++g_stats.primitives;
+            // PSPRECOMP_GE_NO_RENDER=1: lists and callbacks run, nothing is drawn
+            // (isolates a rasterizer problem from the rest of boot).
+            static const bool no_render = std::getenv("PSPRECOMP_GE_NO_RENDER") != nullptr;
+            if (no_render) break;
             GeRenderStats render_stats{};
             std::string render_error;
             if (!vcs::render_ge_primitive(runtime.memory(), ge_state.commands, ge_state.transform,
