@@ -10,6 +10,7 @@ Call them through the workspace-root launcher `psp.ps1`:
 | Command | Script |
 |---|---|
 | `.\psp.ps1 -Game pw -Stage regen\|build\|run\|all [-Trace] [-Env @{..}] [-DryRun]` | `stage.ps1` |
+| `.\psp.ps1 loop [-Max 3] [-DryRun]` | `loop.ps1`: unattended; runs SESSION-PLAN.md sessions back to back, one fresh `claude -p` conversation each; stops on no progress, NEEDS REVIEW or an error |
 | `.\psp.ps1 session [-Game pw]` | `session.ps1`: no -Game = the next SESSION-PLAN.md session + its game's brief |
 | `.\psp.ps1 stop -Game pw` / `-Log <file>` | `stop.ps1` |
 | `.\psp.ps1 hle <NID or name>` | `hle.ps1` |
@@ -22,7 +23,7 @@ Call them through the workspace-root launcher `psp.ps1`:
 The launcher is just:
 ```powershell
 $bringup = Join-Path $PSScriptRoot 'psp-native-runtime\bringup'
-# first arg session|stop|hle|coverage|lifted|port|watch -> that script, otherwise stage.ps1
+# first arg session|stop|hle|coverage|lifted|port|watch|loop -> that script, otherwise stage.ps1
 ```
 
 Rules for changes:
