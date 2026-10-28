@@ -8,25 +8,32 @@
 //
 // Build (any C++20 compiler; on the work PC the drive's llvm-mingw clang):
 //   clang++ -std=c++20 -O1 -DGAME_NS=peace_walker -I psp-native-runtime/include
-//     -I mgs-peace-walker/host psp-native-runtime/bringup/tests/scheduler_test.cpp
-//     mgs-peace-walker/host/thread_manager.cpp psp-native-runtime/src/*.cpp -o scheduler_test.exe
+//     -I psp-native-runtime/profiles/vcs/host -I mgs-peace-walker/host
+//     psp-native-runtime/bringup/tests/scheduler_test.cpp mgs-peace-walker/host/thread_manager.cpp
+//     psp-native-runtime/profiles/vcs/host/framebuffer_capture.cpp psp-native-runtime/src/*.cpp
+//     -o scheduler_test.exe
 // (BBS: -DGAME_NS=bbs and kh-bbs/host. Add -static with llvm-mingw so the exe
 // finds its runtime.) At home, from a "Developer PowerShell for VS":
 //   cl /std:c++20 /EHsc /O1 /DGAME_NS=peace_walker /I psp-native-runtime\include
-//     /I mgs-peace-walker\host psp-native-runtime\bringup\tests\scheduler_test.cpp
-//     mgs-peace-walker\host\thread_manager.cpp psp-native-runtime\src\*.cpp /Fe:scheduler_test.exe
+//     /I psp-native-runtime\profiles\vcs\host /I mgs-peace-walker\host
+//     psp-native-runtime\bringup\tests\scheduler_test.cpp mgs-peace-walker\host\thread_manager.cpp
+//     psp-native-runtime\profiles\vcs\host\framebuffer_capture.cpp psp-native-runtime\src\*.cpp
+//     /Fe:scheduler_test.exe
 // Exit code 0 = all scenarios passed. Run it after any thread_manager change.
 //
 // Checked 2026-10-28 (work PC, clang): the 10/28 S2b scheduler fails scenario
 // 1 exactly like the game (Main 0 frames, draw/Stream 333k loops, dispatch
-// limit) and scenario 3; the S2c scheduler passes all three, PW and BBS.
+// limit) and scenario 3; the S2c scheduler passes all five, PW and BBS.
 
+#include "display_state.hpp"
 #include "thread_manager.hpp"
 
 #include "psprecomp/runtime.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <string>
@@ -253,6 +260,51 @@ std::uint32_t build_s4() {
     return start;
 }
 
+// --- Scenario 5: frame dumps. A framebuffer in VRAM with a test pattern, a
+// few vblank waits, PSPRECOMP_FRAME_DUMP_DIR set: a 480x272 PPM must appear
+// with the pattern's colors.
+int s5_frames;
+std::string g_dump_dir;
+
+std::uint32_t build_s5() {
+    s5_frames = 0;
+    // 8888 framebuffer at the start of VRAM, stride 512: left half red, right half blue.
+    GAME_NS::display_state.frame_buffer = 0x04000000u;
+    GAME_NS::display_state.buffer_width = 512u;
+    GAME_NS::display_state.pixel_format = 3u;
+    for (std::uint32_t y = 0; y < 272u; ++y)
+        for (std::uint32_t x = 0; x < 480u; ++x)
+            g_rt->memory().store32(0x04000000u + (y * 512u + x) * 4u, x < 240u ? 0xFF0000FFu : 0xFFFF0000u);
+    const std::uint32_t loop = g_next_code;
+    block([=](AllegrexContext &c) {
+        if (++s5_frames > 3) { call(c, stub("Test", 1u), loop); return; }
+        call(c, stub("sceDisplay", kVblank), loop); });
+    return loop;   // runs on module_start itself
+}
+
+bool check_s5(const std::string &stop) {
+    namespace fs = std::filesystem;
+    std::string first;
+    if (fs::exists(g_dump_dir))
+        for (const auto &e : fs::directory_iterator(g_dump_dir))
+            if (e.path().extension() == ".ppm") { first = e.path().string(); break; }
+    if (first.empty()) { std::printf("      no .ppm in %s\n", g_dump_dir.c_str()); return false; }
+    std::FILE *f = std::fopen(first.c_str(), "rb");
+    if (!f) return false;
+    char magic[3]{}; int w = 0, h = 0, maxv = 0;
+    const int got = std::fscanf(f, "%2s %d %d %d", magic, &w, &h, &maxv);
+    std::fgetc(f);
+    unsigned char left[3]{}, right[3]{};
+    std::fread(left, 1, 3, f);                       // pixel (0,0)
+    std::fseek(f, (479 - 1) * 3, SEEK_CUR);          // to pixel (479,0)
+    std::fread(right, 1, 3, f);
+    std::fclose(f);
+    std::printf("      %s: %s %dx%d, left=(%d,%d,%d) right=(%d,%d,%d)\n", fs::path(first).filename().string().c_str(),
+                magic, w, h, left[0], left[1], left[2], right[0], right[1], right[2]);
+    return stop == "test done" && got == 4 && std::string(magic) == "P6" && w == 480 && h == 272 &&
+           left[0] == 255 && left[2] == 0 && right[0] == 0 && right[2] == 255;
+}
+
 } // namespace
 
 int main() {
@@ -274,6 +326,19 @@ int main() {
             std::printf("      waits ok=%d errors=%d signals=%d\n", s4_waits_ok, s4_waits_bad, s4_signals);
             return stop == "test done" && s4_waits_ok >= 50 && s4_waits_bad == 0;
         });
+    {
+        namespace fs = std::filesystem;
+        g_dump_dir = (fs::temp_directory_path() / "psp_scheduler_test_frames").string();
+        fs::remove_all(g_dump_dir);
+        fs::create_directories(g_dump_dir);
+#ifdef _WIN32
+        _putenv_s("PSPRECOMP_FRAME_DUMP_DIR", g_dump_dir.c_str());
+#else
+        setenv("PSPRECOMP_FRAME_DUMP_DIR", g_dump_dir.c_str(), 1);
+#endif
+        failed += !run_scenario("vblank writes a 480x272 frame dump with the right colors", build_s5, check_s5);
+        fs::remove_all(g_dump_dir);
+    }
     std::printf("%s\n", failed == 0 ? "ALL PASSED" : "FAILURES");
     return failed == 0 ? 0 : 1;
 }
