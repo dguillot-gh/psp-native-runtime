@@ -10,12 +10,40 @@
     - git state of the game repo and psp-native-runtime (uncommitted files, last commits)
   Run it first; then read only what it points to.
 
+  With no -Game it starts with the session to do now (the first "## [ ]" in SESSION-PLAN.md,
+  printed in full) and picks the game from its title.
+
 .EXAMPLE
+  .\psp.ps1 session            # start of every conversation: the session to do now + its game
   .\psp.ps1 session -Game pw
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory = $true)][ValidateSet('pw', 'bbs')][string] $Game)
+param([ValidateSet('pw', 'bbs', '')][string] $Game = '')
 . "$PSScriptRoot\common.ps1"
+
+# The session to do now: the first "## [ ]" heading of SESSION-PLAN.md, up to the next heading.
+$plan = Join-Path $PspRoot 'SESSION-PLAN.md'
+$next = $null; $body = @()
+if (Test-Path -LiteralPath $plan) {
+    foreach ($l in Get-Content -LiteralPath $plan) {
+        if ($l -like '## *') {
+            if ($next) { break }
+            if ($l -match '^## \[ \] ') { $next = $l -replace '^## \[ \] ', '' }
+            continue
+        }
+        if ($next) { $body += $l }
+    }
+}
+if (-not $Game) {
+    if (-not $next) { Write-Host 'All sessions in SESSION-PLAN.md are marked [x]. Nothing to do: tell the user.'; exit 0 }
+    Write-Host "# DO NOW: $next"
+    Write-Host '(First session in SESSION-PLAN.md not marked [x]. This is a new conversation: start it now,'
+    Write-Host ' without asking. Stop after this one session.)'
+    $body | ForEach-Object { Write-Host $_ }
+    $title = ($next -split ':', 2)[0]
+    if ($title -match '\bPW\b') { $Game = 'pw' } elseif ($title -match '\bBBS\b') { $Game = 'bbs' } else { $Game = 'pw' }
+    Write-Host "`n(brief for $Game below; for the other game: .\psp.ps1 session -Game $(if ($Game -eq 'pw') { 'bbs' } else { 'pw' }))`n"
+}
 $g = Get-PspGame $Game
 Write-Host "# $($g.Name) - session brief $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
 
@@ -53,13 +81,9 @@ foreach ($repo in @($g.Dir, $PspRuntime)) {
     Write-Host "  $name - $($changed.Count) uncommitted file(s); last commit: $last"
 }
 
-# Next session from the plan (first "## [ ]" heading) - the plan, not this brief, says what to do.
-$plan = Join-Path $PspRoot 'SESSION-PLAN.md'
-if (Test-Path -LiteralPath $plan) {
-    $next = Select-String -LiteralPath $plan -Pattern '^## \[ \] ' | Select-Object -First 1
-    Write-Host "`n## Next session (SESSION-PLAN.md)"
-    if ($next) { Write-Host "  $($next.Line -replace '^## \[ \] ', '')" } else { Write-Host '  all sessions marked [x]' }
-}
+# Next session from the plan - the plan, not this brief, says what to do.
+Write-Host "`n## Session to do now (SESSION-PLAN.md)"
+if ($next) { Write-Host "  $next" } else { Write-Host '  all sessions marked [x]' }
 
 Write-Host "`n## Tools"
 Write-Host "  .\psp.ps1 -Game $Game -Stage build|run [-Trace]   build / run, short summary"

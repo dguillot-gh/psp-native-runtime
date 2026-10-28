@@ -10,7 +10,7 @@ Call them through the workspace-root launcher `psp.ps1`:
 | Command | Script |
 |---|---|
 | `.\psp.ps1 -Game pw -Stage regen\|build\|run\|all [-Trace] [-Env @{..}] [-DryRun]` | `stage.ps1` |
-| `.\psp.ps1 session -Game pw` | `session.ps1` |
+| `.\psp.ps1 session [-Game pw]` | `session.ps1`: no -Game = the next SESSION-PLAN.md session + its game's brief |
 | `.\psp.ps1 stop -Game pw` / `-Log <file>` | `stop.ps1` |
 | `.\psp.ps1 hle <NID or name>` | `hle.ps1` |
 | `.\psp.ps1 coverage -Game pw` | `coverage.ps1` |
