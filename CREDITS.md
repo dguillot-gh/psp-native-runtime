@@ -127,4 +127,4 @@ at the pinned commit if the local copies are ever deleted. Pins recorded 2026-10
 | `references/sw-renegade-squadron/` | `https://github.com/GTTeancum/StarWars-RenegadeSquadron-PC.git` | `3a27c97` | Reference (SW: Renegade Squadron PC). |
 | `references/daxter-psp-decomp/` | `https://github.com/llesieur99/daxter-psp-decomp.git` | `1175478` | GPL reference (Daxter decomp). |
 | `references/daxter-recompiled/` | `https://github.com/anthonyhfm/daxter-recompiled.git` | `c0c8cc0` | GPL reference (Daxter recompiled). |
-| `references/pspdecrypt/` | `https://github.com/John-K/pspdecrypt` | `c156627` | GPL; knowledge source for `~PSP` decryption (`tools/pspdec` re-implements the pattern). |
+| `references/pspdecrypt/` | `https://github.com/John-K/pspdecrypt` | `c156627` | GPL. `tools/pspdec` (pspdec, pgddec) **links its libkirk/PrxDecrypter at build time**: local-only decryption tools for game files, never shipped and never linked into a runtime or game exe. Their output (decrypted EBOOT, decrypted PGD data) stays in `extracted/`. |

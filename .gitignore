@@ -58,3 +58,4 @@ __pycache__/
 # Object files from building tools/pspdec against references/pspdecrypt.
 *.o
 /tools/pspdec/build/
+/tools/pspdec/build-cmake/
