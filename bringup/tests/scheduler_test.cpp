@@ -224,6 +224,35 @@ std::uint32_t build_s3() {
     return start;
 }
 
+// --- Scenario 4: plain sceKernelWaitSema on an empty semaphore must block until
+// a SignalSema, then return 0 (it used to return 0x800201A8 at once).
+constexpr std::uint32_t kWaitSema = 0x4E3A1105u;
+int s4_waits_ok, s4_waits_bad, s4_signals;
+
+std::uint32_t build_s4() {
+    s4_waits_ok = s4_waits_bad = s4_signals = 0;
+    static std::uint32_t sema;
+    // waiter (20): loop { WaitSema(sema) -> check v0 }
+    const std::uint32_t waiter = g_next_code;
+    block([=](AllegrexContext &c) {
+        if (s4_waits_ok + s4_waits_bad >= 50) { call(c, stub("Test", 1u), waiter); return; }
+        call(c, stub("ThreadManForUser", kWaitSema), waiter + 4u, sema, 1u); });
+    block([=](AllegrexContext &c) { (c.gpr[2] == 0u ? s4_waits_ok : s4_waits_bad) += 1; c.pc = waiter; });
+    // signaller (40): loop { DelayThread; SignalSema(sema) }
+    const std::uint32_t signaller = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kDelay), signaller + 4u, 1000u); });
+    block([=](AllegrexContext &c) { ++s4_signals; call(c, stub("ThreadManForUser", kSignalSema), signaller, sema, 1u); });
+    const std::uint32_t start = g_next_code;
+    const std::uint32_t ns = guest_string("sema"), nw = guest_string("waiter"), nsg = guest_string("signaller");
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateSema), start + 4u, ns, 0u, 0u, 1u); });
+    block([=](AllegrexContext &c) { sema = c.gpr[2]; call(c, stub("ThreadManForUser", kCreateThread), start + 8u, nsg, signaller, 40u, 0x1000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 12u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kCreateThread), start + 16u, nw, waiter, 20u, 0x1000u); });
+    block([=](AllegrexContext &c) { call(c, stub("ThreadManForUser", kStartThread), start + 20u, c.gpr[2]); });
+    block([=](AllegrexContext &c) { c.pc = 0u; c.set_gpr(31u, 0u); });
+    return start;
+}
+
 } // namespace
 
 int main() {
@@ -240,6 +269,11 @@ int main() {
         });
     failed += !run_scenario("a sleeper with no waker ends in a deadlock stop", build_s3,
         [](const std::string &stop) { return stop.find("deadlock") != std::string::npos; });
+    failed += !run_scenario("plain WaitSema blocks until SignalSema and returns 0", build_s4,
+        [](const std::string &stop) {
+            std::printf("      waits ok=%d errors=%d signals=%d\n", s4_waits_ok, s4_waits_bad, s4_signals);
+            return stop == "test done" && s4_waits_ok >= 50 && s4_waits_bad == 0;
+        });
     std::printf("%s\n", failed == 0 ? "ALL PASSED" : "FAILURES");
     return failed == 0 ? 0 : 1;
 }
