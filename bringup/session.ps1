@@ -53,9 +53,19 @@ foreach ($repo in @($g.Dir, $PspRuntime)) {
     Write-Host "  $name - $($changed.Count) uncommitted file(s); last commit: $last"
 }
 
+# Next session from the plan (first "## [ ]" heading) - the plan, not this brief, says what to do.
+$plan = Join-Path $PspRoot 'SESSION-PLAN.md'
+if (Test-Path -LiteralPath $plan) {
+    $next = Select-String -LiteralPath $plan -Pattern '^## \[ \] ' | Select-Object -First 1
+    Write-Host "`n## Next session (SESSION-PLAN.md)"
+    if ($next) { Write-Host "  $($next.Line -replace '^## \[ \] ', '')" } else { Write-Host '  all sessions marked [x]' }
+}
+
 Write-Host "`n## Tools"
 Write-Host "  .\psp.ps1 -Game $Game -Stage build|run [-Trace]   build / run, short summary"
 Write-Host "  .\psp.ps1 stop -Game $Game                    lines leading to the last stop"
 Write-Host "  .\psp.ps1 hle <NID or name>                  everything about one import"
 Write-Host "  .\psp.ps1 coverage -Game $Game                handled vs missing imports"
+Write-Host "  .\psp.ps1 port -Game $Game                    missing imports VCS already has (copy those)"
+Write-Host "  .\psp.ps1 lifted <addr> -Game $Game          is an address lifted (UNLIFTED CODE stops)"
 Write-Host "  End of session: update $(Get-RelPath $notes) and commit in $(Split-Path -Leaf $g.Dir)."
