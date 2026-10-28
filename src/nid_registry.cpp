@@ -23,6 +23,7 @@ NidRegistry::NidRegistry() {
     add("IoFileMgrForUser", 0x06A70004u, "sceIoMkdir");
     add("IoFileMgrForUser", 0xACE946E8u, "sceIoGetstat");
     add("IoFileMgrForUser", 0x54F5FB11u, "sceIoDevctl");
+    add("IoFileMgrForUser", 0x63632449u, "sceIoIoctl");
     add("IoFileMgrForUser", 0xB293727Fu, "sceIoChangeAsyncPriority");
     add("IoFileMgrForUser", 0xB29DDF9Cu, "sceIoDopen");
     add("IoFileMgrForUser", 0xE3EB004Cu, "sceIoDread");
