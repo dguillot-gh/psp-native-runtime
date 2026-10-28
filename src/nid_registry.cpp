@@ -57,6 +57,7 @@ NidRegistry::NidRegistry() {
     add("ThreadManForUser", 0x840E8133u, "sceKernelWaitThreadEndCB");
     add("ThreadManForUser", 0x9FA03CD3u, "sceKernelDeleteThread");
     add("ThreadManForUser", 0x68DA9E36u, "sceKernelDelayThreadCB");
+    add("ThreadManForUser", 0xD59EAD2Fu, "sceKernelWakeupThread");
     add("ThreadManForUser", 0xE81CAF8Fu, "sceKernelCreateCallback");
     add("ThreadManForUser", 0x19CFF145u, "sceKernelCreateLwMutex");
     add("ThreadManForUser", 0x60107536u, "sceKernelDeleteLwMutex");
