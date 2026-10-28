@@ -128,6 +128,7 @@ NidRegistry::NidRegistry() {
     add("sceCtrl", 0xB1D0E5CDu, "sceCtrlPeekLatch");
     add("sceCtrl", 0x0B588501u, "sceCtrlReadLatch");
     add("sceGe_user", 0xE47E40E4u, "sceGeEdramGetAddr");
+    add("sceGe_user", 0xA4FC06A4u, "sceGeSetCallback");
     add("sceGe_user", 0x1F6752ADu, "sceGeEdramGetSize");
     add("sceGe_user", 0xB77905EAu, "sceGeEdramSetAddrTranslation");
     add("sceUmdUser", 0x46EBB729u, "sceUmdCheckMedium");
