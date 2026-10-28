@@ -6,26 +6,20 @@
 // switched threads). Each scenario reproduces a scheduling pattern seen in a
 // real run and checks that every thread still makes progress.
 //
-// Build (any C++20 compiler; on the work PC the drive's llvm-mingw clang):
-//   clang++ -std=c++20 -O1 -DGAME_NS=peace_walker -I psp-native-runtime/include
-//     -I psp-native-runtime/profiles/vcs/host -I mgs-peace-walker/host
-//     psp-native-runtime/bringup/tests/scheduler_test.cpp mgs-peace-walker/host/thread_manager.cpp
-//     psp-native-runtime/profiles/vcs/host/framebuffer_capture.cpp psp-native-runtime/src/*.cpp
-//     -o scheduler_test.exe
-// (BBS: -DGAME_NS=bbs and kh-bbs/host. Add -static with llvm-mingw so the exe
-// finds its runtime.) At home, from a "Developer PowerShell for VS":
-//   cl /std:c++20 /EHsc /O1 /DGAME_NS=peace_walker /I psp-native-runtime\include
-//     /I psp-native-runtime\profiles\vcs\host /I mgs-peace-walker\host
-//     psp-native-runtime\bringup\tests\scheduler_test.cpp mgs-peace-walker\host\thread_manager.cpp
-//     psp-native-runtime\profiles\vcs\host\framebuffer_capture.cpp psp-native-runtime\src\*.cpp
-//     /Fe:scheduler_test.exe
-// Exit code 0 = all scenarios passed. Run it after any thread_manager change.
+// Build and run at home: .\psp.ps1 test -Game pw|bbs (the SchedulerTest target
+// in each game's CMakeLists.txt: this file + host/thread_manager.cpp + the VCS
+// renderer set + host-shared/ge_display.cpp, linked with d3d12/dxgi/d3dcompiler).
+// By hand with the drive's llvm-mingw clang: the same sources, -std=c++20
+// -static -DGAME_NS=peace_walker (or bbs), include dirs psp-native-runtime/include,
+// profiles/vcs/host, host-shared and the game's host/, plus src/*.cpp.
+// Exit code 0 = all scenarios passed. Run it after any thread_manager or GE change.
 //
 // Checked 2026-10-28 (work PC, clang): the 10/28 S2b scheduler fails scenario
 // 1 exactly like the game (Main 0 frames, draw/Stream 333k loops, dispatch
-// limit) and scenario 3; the S2c scheduler passes all five, PW and BBS.
+// limit) and scenario 3; the S2c scheduler passes all six, PW and BBS.
 
 #include "display_state.hpp"
+#include "ge_display.hpp"
 #include "thread_manager.hpp"
 
 #include "psprecomp/runtime.hpp"
@@ -125,6 +119,7 @@ bool run_scenario(const char *name, const std::function<std::uint32_t()> &build,
     GAME_NS::ThreadManager tm;
     tm.initialize(rt, 0x09FFFF00u);
     tm.install_hles(rt);
+    psphost::install_ge_display(rt, psphost::GeDisplayOptions{[] { return 0x06060010u; }});
     rt.register_hle("Test", 1u, [](Runtime &r, AllegrexContext &) { r.stop("test done"); });
     const std::uint32_t entry = build();
     rt.run(entry, 2'000'000u);
@@ -305,6 +300,79 @@ bool check_s5(const std::string &stop) {
            left[0] == 255 && left[2] == 0 && right[0] == 0 && right[2] == 255;
 }
 
+// --- Scenario 6: real GE (host-shared/ge_display.cpp + VCS rasterizer). A
+// display list sets an 8888 framebuffer at VRAM 0x04000000 (stride 512) and
+// draws one green through-mode sprite (100,50)-(200,150), then FINISH/END. A
+// finish callback registered with sceGeSetCallback must run as guest code with
+// a0 = FINISH token, a1 = its argument, and the thread must then resume past
+// sceGeListEnQueue with the list id in v0.
+int s6_callback_calls;
+std::uint32_t s6_callback_a0, s6_callback_a1, s6_enqueue_v0;
+std::uint32_t s6_green_inside, s6_corner;
+
+std::uint32_t build_s6() {
+    s6_callback_calls = 0;
+    s6_callback_a0 = s6_callback_a1 = s6_enqueue_v0 = 0u;
+    auto &mem = g_rt->memory();
+    for (std::uint32_t i = 0; i < 512u * 272u; ++i) mem.store32(0x04000000u + i * 4u, 0u);   // clear VRAM
+    const std::uint32_t list = 0x08D00000u, verts = 0x08D10000u, cbdata = 0x08D20000u;
+    const std::uint32_t words[] = {
+        0x9C000000u,                                  // FBP low 24 bits: VRAM offset 0
+        0x9D000000u | (0x04u << 16u) | 512u,          // FBW 512
+        0xD2000003u,                                  // PSM 8888
+        0xD4000000u,                                  // scissor (0,0)
+        0xD5000000u | (271u << 10u) | 479u,           //   to (479,271)
+        0x15000000u, 0x16000000u | (271u << 10u) | 479u,   // region
+        0x12000000u | 0x800000u | (7u << 2u) | (2u << 7u), // VTYPE: through, color 8888, pos s16
+        0x10000000u | (((verts >> 24u) & 0xFu) << 16u),   // BASE
+        0x01000000u | (verts & 0x00FFFFFFu),          // VADDR
+        0x04000000u | (6u << 16u) | 2u,               // PRIM sprites, 2 vertices
+        0x0F00ABCDu,                                  // FINISH, token 0xABCD
+        0x0C000000u,                                  // END
+    };
+    for (std::size_t i = 0; i < std::size(words); ++i) mem.store32(list + static_cast<std::uint32_t>(i) * 4u, words[i]);
+    // Vertex: u32 color (ABGR), s16 x, y, z, padding -> 12 bytes.
+    const auto vertex = [&](std::uint32_t at, std::int16_t x, std::int16_t y) {
+        mem.store32(at, 0xFF00FF00u);                 // opaque green
+        mem.store16(at + 4u, static_cast<std::uint16_t>(x));
+        mem.store16(at + 6u, static_cast<std::uint16_t>(y));
+        mem.store16(at + 8u, 0u);
+        mem.store16(at + 10u, 0u);
+    };
+    vertex(verts, 100, 50);
+    vertex(verts + 12u, 200, 150);
+
+    // Finish callback (guest code): record a0/a1, return to ra (0x4 trampoline).
+    const std::uint32_t finish_fn = g_next_code;
+    block([=](AllegrexContext &c) { ++s6_callback_calls; s6_callback_a0 = c.gpr[4]; s6_callback_a1 = c.gpr[5]; c.pc = c.gpr[31]; });
+    mem.store32(cbdata + 0u, 0u);                     // signal function: none
+    mem.store32(cbdata + 4u, 0u);
+    mem.store32(cbdata + 8u, finish_fn);
+    mem.store32(cbdata + 12u, 0x1234u);
+
+    const std::uint32_t start = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("sceGe_user", 0xA4FC06A4u), start + 4u, cbdata); });   // SetCallback
+    block([=](AllegrexContext &c) { call(c, stub("sceGe_user", 0xAB49E76Au), start + 8u, list, 0u, c.gpr[2], 0u); });
+    block([=](AllegrexContext &c) {
+        s6_enqueue_v0 = c.gpr[2];
+        s6_green_inside = g_rt->memory().load32(0x04000000u + (100u * 512u + 150u) * 4u);
+        s6_corner = g_rt->memory().load32(0x04000000u + (10u * 512u + 10u) * 4u);
+        call(c, stub("Test", 1u), start + 8u);
+    });
+    return start;
+}
+
+bool check_s6(const std::string &stop) {
+    const auto &st = psphost::ge_display_stats();
+    std::printf("      lists=%llu commands=%llu prims=%llu callbacks=%d (a0=%08X a1=%08X) v0=%08X pixel(150,100)=%08X pixel(10,10)=%08X\n",
+                static_cast<unsigned long long>(st.lists_completed), static_cast<unsigned long long>(st.commands),
+                static_cast<unsigned long long>(st.primitives), s6_callback_calls, s6_callback_a0, s6_callback_a1,
+                s6_enqueue_v0, s6_green_inside, s6_corner);
+    return stop == "test done" && st.lists_completed == 1u && s6_callback_calls == 1 &&
+           s6_callback_a0 == 0xABCDu && s6_callback_a1 == 0x1234u && (s6_enqueue_v0 & 0xFF000000u) == 0x35000000u &&
+           (s6_green_inside & 0x00FFFFFFu) == 0x0000FF00u && (s6_corner & 0x00FFFFFFu) == 0u;
+}
+
 } // namespace
 
 int main() {
@@ -339,6 +407,7 @@ int main() {
         failed += !run_scenario("vblank writes a 480x272 frame dump with the right colors", build_s5, check_s5);
         fs::remove_all(g_dump_dir);
     }
+    failed += !run_scenario("GE draws a sprite into VRAM and runs the finish callback", build_s6, check_s6);
     std::printf("%s\n", failed == 0 ? "ALL PASSED" : "FAILURES");
     return failed == 0 ? 0 : 1;
 }
