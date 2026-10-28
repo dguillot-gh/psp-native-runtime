@@ -82,6 +82,53 @@ at first (see Phase 2).
   misbehaves, add a `#if` keyed to a compile definition, the way Renegade sets
   `RENEGADE_MATERIAL_AUDIT009` on `ge_renderer.cpp`.
 
+#### Pre-mapped GE copy list (work PC, 10/28; a sub-agent mapped it, spot-checked)
+
+**Key fact: with `PSPRECOMP_GE_ASYNC` unset, VCS's GE path never blocks or suspends a thread.**
+`execute_ge_list` runs the whole list inline inside the HLE call; `ge_async_wait_idle` returns
+`true` at once (4794). There are no `enqueue_continuation`/`activate_next_thread` calls in
+4240-5010 (grep-checked). The only scheduler contact is the guest-callback chain, which bring-up skips.
+
+Copy into `host\ge_display.cpp` (all `vcs_profile.cpp` lines; ~950 without diagnostics):
+| What | Lines | Notes |
+|---|---|---|
+| State: `ge_edram_translation`, `GeCallbackRecord`/`GeCallbackTable`/`ge_callback_table` | 990-1001 | |
+| `GeListState`, `GeStackEntry`, `GeListRecord` | 1003-1045 | per-list PC, stall, call stack |
+| `GeState`, `GeListTable`, `ge_state`, revisions, `ge_list_table` | 1047-1084 | GE register file |
+| `ge_execution_stop` | 1154-1160 | sync case just calls `runtime.stop` |
+| Context buffer: `kGeContextCommandRanges` … `restore_ge_list_context` | 1177-1250 | for save/restore-context HLEs |
+| `ge_command_affects_lighting` | 1190-1197 | |
+| Constants `kGeListIdMagic`, `kGeCommand*`, `kGeSignal*`, `ge_command_affects_gpu_draw_descriptor` | 3222-3275 | |
+| `ge_relative_address`, `ge_list_status` | 3277-3300 | |
+| `append_ge_callback` | 3900-3915 | builds the callback list; keep it, then ignore the list |
+| `execute_ge_list` | 4246-4690 | the command walker. **Drop the render-trace/diag block 4433-4536** |
+| `allocate_ge_list_id` | 4837-4849 | |
+| `enqueue_ge_display_list` | 4852-4905 + 4965-5005 | **skip 4906-4963 (async)** |
+| The sceGe_user HLE lambdas | 6497-6737 | skip the async branches: 6560-6584, 6625-6635, 6656-6667, 6682-6696 |
+| Small helpers it needs | `set_success` 2492, `compiled_sdk_version` 950 | our hosts already track the SDK version: wire it in |
+
+Also needed: diagnostics globals the walker touches (`frame_time_stats` 3920-3932,
+`ge_commands_this_vblank` 3943, `*_diag_enabled` 3333/4141/4146, `parse_environment_u64` 1328,
+`display_vblank_index` 1306). Copy them, or replace each with a constant `false`/`0`.
+
+**Skip entirely (async):** 1094-1175 except `ge_async_enabled()`/`ge_async_running()` (keep both,
+returning `false`), and 4693-4835.
+
+**Skip for now (guest callbacks, all [THREAD]):** `GuestCallbackInvocation`/`pending_guest_callbacks`
+1062/1085, `start_next_guest_callback` 3363, `maybe_start_pending_guest_callback` 3398,
+`queue_guest_callback_chain` 3406, `AsyncReturnFrame` 1256-1273, `vcs_post_import_hook` 3424,
+`vcs_interrupt_return` 5095 (the 0x4 trampoline). Where the HLEs call `queue_guest_callback_chain`,
+do the bring-up substitute instead: if the callback vector holds a SIGNAL or FINISH, set bit 1 of
+the **SceGuSignal** event flag through our ThreadManager. Remember that flag's uid when
+`sceKernelCreateEventFlag` creates it by that name, and expose a small
+`ThreadManager::set_event_flag_bits(uid, bits)` that does what the SetEventFlag HLE does (wake waiters too).
+
+Calls into other files: only `ge_renderer.hpp` (`GeTransformState`, `reset_ge_transform_state`,
+`update_ge_transform_state`, `test_ge_bounding_box`, `render_ge_primitive`, `GeBoundingBoxResult`,
+`GeRenderStats`) and the runtime's memory API. No `vcs_config` flags and no fixed VCS addresses on
+this path. GE state reset: VCS does it in `install_profile` (5303-5311, 5323-5324); do the same
+in the game's init.
+
 ### Phase 3: a window and 60 fps pacing
 - VCS has `display_window.cpp` + `dx12_presenter.cpp` (Win32/DX12, our repo). Renegade used SDL
   instead (`display_sdl.cpp`). Use VCS's: it's already Windows-native, with no new dependency.
