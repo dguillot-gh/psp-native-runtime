@@ -451,6 +451,22 @@ std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t p
             << source_length << "u, " << operation << "u);\n";
         break;
     }
+    case psprecomp::OpcodeKind::Vi2x: {
+        const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
+        out << "    ctx.execute_vfpu_vi2x(" << (d.word & 0x7Fu) << "u, " << ((d.word >> 8u) & 0x7Fu) << "u, "
+            << (size_code + 1u) << "u, " << ((d.word >> 16u) & 3u) << "u);\n";
+        break;
+    }
+    case psprecomp::OpcodeKind::Vsgn: {
+        // Per-lane sign: -1, 0 or 1 (PPSSPP Int_Vsgn).
+        const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
+        const std::uint32_t length = size_code + 1u;
+        out << "    { float vfpu_s[4]{}, vfpu_d[4]{};\n"
+            << "      ctx.read_vfpu_vector_with_source_prefix(vfpu_s, " << ((d.word >> 8u) & 0x7Fu) << "u, " << length << "u, 0u);\n"
+            << "      for (std::uint32_t i = 0; i < " << length << "u; ++i) vfpu_d[i] = vfpu_s[i] == 0.0f ? 0.0f : (vfpu_s[i] < 0.0f ? -1.0f : 1.0f);\n"
+            << "      ctx.write_vfpu_vector_with_destination_prefix(vfpu_d, " << (d.word & 0x7Fu) << "u, " << length << "u); }\n";
+        break;
+    }
     case psprecomp::OpcodeKind::Mtv:
         out << "    ctx.set_vfpu_scalar_bits(" << (d.word & 0xFFu) << "u, " << reg(d.rt) << ");\n";
         break;

@@ -1,6 +1,8 @@
 #include "ge_display.hpp"
 
 #include "ge_renderer.hpp"
+#include "framebuffer_capture.hpp"
+#include "guest_calls.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -99,12 +101,7 @@ struct GeListTable {
     std::vector<std::uint32_t> queue;
 };
 
-struct GuestCallbackInvocation {
-    std::uint32_t function{};
-    std::uint32_t a0{};
-    std::uint32_t a1{};
-    std::uint32_t a2{};
-};
+using GuestCallbackInvocation = GuestCall;
 
 GeState ge_state{};
 // Revisions let the renderer reuse decoded draw/lighting/camera state between
@@ -274,68 +271,34 @@ bool append_ge_callback(const GeListRecord &list, bool signal, std::uint16_t tok
     return true;
 }
 
-// Guest callbacks run on the thread that called the GE HLE, like an interrupt
-// handler: each one starts from that thread's saved context (same SP and
-// registers) with a0-a2 set and ra = 0x4. When it returns to 0x4 the next one
-// starts, and after the last the thread resumes past the HLE (VCS 3363-3422,
-// 5095-5125). A callback may block (e.g. SetEventFlag wakes a waiter, or a
-// semaphore); the chain is per PSP thread, so it continues when that thread runs.
-constexpr std::uint32_t kCallbackReturnAddress = 0x00000004u;
-struct CallbackChain {
-    psprecomp::AllegrexContext resume{};
-    std::vector<GuestCallbackInvocation> calls;
-    std::size_t next{};
-};
-std::unordered_map<std::int32_t, CallbackChain> callback_chains;
-
-bool start_next_callback(psprecomp::AllegrexContext &ctx) {
-    const auto found = callback_chains.find(psprecomp::runtime_thread_uid());
-    if (found == callback_chains.end()) return false;
-    CallbackChain &chain = found->second;
-    if (chain.next >= chain.calls.size()) {
-        ctx = chain.resume;
-        callback_chains.erase(found);
-        return true;
-    }
-    const GuestCallbackInvocation call = chain.calls[chain.next++];
-    ctx = chain.resume;
-    ctx.set_gpr(4, call.a0);
-    ctx.set_gpr(5, call.a1);
-    ctx.set_gpr(6, call.a2);
-    ctx.set_gpr(31, kCallbackReturnAddress);
-    ctx.pc = call.function;
-    ++g_stats.callbacks_run;
-    if (ge_diag_enabled())
-        std::cerr << "[ge] callback uid=" << psprecomp::runtime_thread_uid()
-                  << " function=" << psprecomp::hex32(call.function)
-                  << " a0=" << psprecomp::hex32(call.a0) << " a1=" << psprecomp::hex32(call.a1)
-                  << " a2=" << psprecomp::hex32(call.a2) << "\n";
-    return true;
-}
-
 // Ends a GE HLE: resume the caller past the import (v0 = result), after the
-// list's callbacks if there are any.
+// list's callbacks if there are any. The callbacks run as guest code on this
+// thread through the shared 0x4 trampoline (guest_calls.hpp).
 void finish_hle(psprecomp::AllegrexContext &ctx, std::uint32_t result,
                 std::vector<GuestCallbackInvocation> callbacks) {
     psprecomp::AllegrexContext resume = ctx;
     resume.set_gpr(2, result);
     resume.pc = ctx.gpr[31];
-    if (callbacks.empty()) { ctx = resume; return; }
-    const std::int32_t uid = psprecomp::runtime_thread_uid();
-    const auto active = callback_chains.find(uid);
-    if (active != callback_chains.end()) {
-        // A callback enqueued more GE work: run those callbacks after the current ones.
-        active->second.calls.insert(active->second.calls.end(), callbacks.begin(), callbacks.end());
-        ctx = resume;
-        return;
-    }
-    callback_chains[uid] = CallbackChain{resume, std::move(callbacks), 0u};
-    (void)start_next_callback(ctx);
+    g_stats.callbacks_run += callbacks.size();
+    if (ge_diag_enabled())
+        for (const auto &call : callbacks)
+            std::cerr << "[ge] callback function=" << psprecomp::hex32(call.function)
+                      << " a0=" << psprecomp::hex32(call.a0) << " a1=" << psprecomp::hex32(call.a1) << "\n";
+    run_guest_calls(ctx, resume, std::move(callbacks));
 }
 
-void callback_return(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    if (!start_next_callback(ctx))
-        runtime.stop("GE callback returned to 0x4 without a saved thread context");
+// PSPRECOMP_GE_FRAME_DUMP=1 (with PSPRECOMP_FRAME_DUMP_DIR): after each completed
+// list, dump the GE's render target (FBP 0x9C, FBW 0x9D, PSM 0xD2) with the same
+// capture code as the display dumps (changed frames only). Shows what the GE draws
+// before the game ever calls sceDisplaySetFrameBuf.
+void dump_ge_target(psprecomp::Runtime &runtime) {
+    static const bool enabled = std::getenv("PSPRECOMP_GE_FRAME_DUMP") != nullptr;
+    if (!enabled) return;
+    const std::uint32_t stride = ge_state.commands[0x9Du] & 0x7FCu;
+    if (stride == 0u) return;
+    vcs::capture_frame_if_requested(runtime.memory(), vcs::FramebufferDescription{
+        0x04000000u | (ge_state.commands[0x9Cu] & 0x001FFFF0u), 480u, 272u, stride,
+        ge_state.commands[0xD2u] & 3u});
 }
 
 // --- Display-list execution (4246-4690, synchronous) ------------------------
@@ -530,6 +493,7 @@ bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
                 } else {
                     list.state = GeListState::Completed;
                     ++g_stats.lists_completed;
+                    dump_ge_target(runtime);
                     restore_ge_list_context(list);
                     (void)append_ge_callback(list, false, token, next_pc, callbacks);
                 }
@@ -638,7 +602,6 @@ void reset_ge_state() {                                              // 5303-531
     ++ge_camera_state_revision;
     vcs::reset_ge_transform_state(ge_state.transform);
     ge_list_table = GeListTable{};
-    callback_chains.clear();
     g_stats = GeDisplayStats{};
 }
 
@@ -649,7 +612,7 @@ const GeDisplayStats &ge_display_stats() noexcept { return g_stats; }
 void install_ge_display(psprecomp::Runtime &runtime, GeDisplayOptions options) {
     g_options = std::move(options);
     reset_ge_state();
-    runtime.register_function(kCallbackReturnAddress, &callback_return, "psp_ge_callback_return");
+    install_guest_calls(runtime);
 
     // HLEs (6497-6737, synchronous branches).
     runtime.register_hle("sceGe_user", 0xE47E40E4u,   // sceGeEdramGetAddr

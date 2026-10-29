@@ -20,6 +20,7 @@
 
 #include "display_state.hpp"
 #include "ge_display.hpp"
+#include "interrupts.hpp"
 #include "thread_manager.hpp"
 
 #include "psprecomp/runtime.hpp"
@@ -120,6 +121,7 @@ bool run_scenario(const char *name, const std::function<std::uint32_t()> &build,
     tm.initialize(rt, 0x09FFFF00u);
     tm.install_hles(rt);
     psphost::install_ge_display(rt, psphost::GeDisplayOptions{[] { return 0x06060010u; }});
+    psphost::install_interrupts(rt);
     rt.register_hle("Test", 1u, [](Runtime &r, AllegrexContext &) { r.stop("test done"); });
     const std::uint32_t entry = build();
     rt.run(entry, 2'000'000u);
@@ -373,6 +375,33 @@ bool check_s6(const std::string &stop) {
            (s6_green_inside & 0x00FFFFFFu) == 0x0000FF00u && (s6_corner & 0x00FFFFFFu) == 0u;
 }
 
+// --- Scenario 7: vblank interrupt handlers (host-shared/interrupts.cpp). The
+// game registers a handler for interrupt 30 (sceKernelRegisterSubIntrHandler +
+// EnableSubIntr) that increments a counter; Main loops "wait for vblank until
+// the counter reaches 5" (PW's frame limiter, 0x0887B6E4). Before the fix the
+// handler never ran and Main spun until the dispatch limit.
+int s7_handler_calls, s7_loops;
+std::uint32_t s7_handler_a0 = 0xFFFFFFFFu, s7_handler_a1;
+
+std::uint32_t build_s7() {
+    s7_handler_calls = s7_loops = 0;
+    constexpr std::uint32_t counter = 0x08D30000u;
+    g_rt->memory().store32(counter, 0u);
+    const std::uint32_t handler = g_next_code;
+    block([=](AllegrexContext &c) {
+        ++s7_handler_calls; s7_handler_a0 = c.gpr[4]; s7_handler_a1 = c.gpr[5];
+        g_rt->memory().store32(counter, g_rt->memory().load32(counter) + 1u);
+        c.pc = c.gpr[31]; });
+    const std::uint32_t start = g_next_code;
+    block([=](AllegrexContext &c) { call(c, stub("InterruptManager", 0xCA04A2B9u), start + 4u, 30u, 0u, handler, 0x77u); });
+    block([=](AllegrexContext &c) { call(c, stub("InterruptManager", 0xFB8E22ECu), start + 8u, 30u, 0u); });
+    block([=](AllegrexContext &c) {                       // loop: counter < 5 ? wait : done
+        if (++s7_loops > 1000) { call(c, stub("Test", 1u), start + 8u); return; }
+        if (g_rt->memory().load32(counter) >= 5u) { call(c, stub("Test", 1u), start + 8u); return; }
+        call(c, stub("sceDisplay", kVblank), start + 8u); });
+    return start;
+}
+
 } // namespace
 
 int main() {
@@ -408,6 +437,13 @@ int main() {
         fs::remove_all(g_dump_dir);
     }
     failed += !run_scenario("GE draws a sprite into VRAM and runs the finish callback", build_s6, check_s6);
+    failed += !run_scenario("vblank interrupt handler runs each vblank (frame-limiter loop ends)", build_s7,
+        [](const std::string &stop) {
+            std::printf("      handler calls=%d (a0=%u a1=0x%X) loop passes=%d counter=%u\n", s7_handler_calls,
+                        s7_handler_a0, s7_handler_a1, s7_loops, g_rt->memory().load32(0x08D30000u));
+            return stop == "test done" && s7_handler_calls == 5 && s7_handler_a0 == 0u && s7_handler_a1 == 0x77u &&
+                   s7_loops <= 10;
+        });
     std::printf("%s\n", failed == 0 ? "ALL PASSED" : "FAILURES");
     return failed == 0 ? 0 : 1;
 }

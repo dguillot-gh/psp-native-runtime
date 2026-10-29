@@ -617,6 +617,51 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
     }
 
+    // VI2UC / VI2C / VI2US / VI2S (operation 0-3): pack the integer bits of
+    // the source lanes into bytes or halfwords, the inverse of vx2i. Matches
+    // PPSSPP's Int_Vi2x: vi2uc keeps bits 30..23 (negative -> 0), vi2c the top
+    // byte, vi2us bits 30..15 (negative -> 0), vi2s the top halfword. Byte packs
+    // take a quad and write one lane; halfword packs write one lane per pair.
+    void execute_vfpu_vi2x(std::uint32_t destination_register,
+                           std::uint32_t source_register,
+                           std::uint32_t source_length,
+                           std::uint32_t operation) noexcept {
+        if (source_length == 0u || source_length > 4u || operation > 3u) return;
+        float source[4]{};
+        read_vfpu_vector(source, source_register, source_length);
+        apply_vfpu_source_prefix(source, source_length, 0u);
+        std::int32_t lanes[4]{};
+        for (std::uint32_t lane = 0u; lane < source_length; ++lane)
+            lanes[lane] = std::bit_cast<std::int32_t>(source[lane]);
+
+        std::uint32_t result_bits[2]{};
+        std::uint32_t destination_length = 1u;
+        if (operation <= 1u) {
+            for (std::uint32_t lane = 0u; lane < 4u; ++lane) {
+                const std::int32_t value = lanes[lane];
+                const std::uint32_t byte = operation == 0u
+                    ? (value < 0 ? 0u : static_cast<std::uint32_t>(value >> 23) & 0xFFu)
+                    : (static_cast<std::uint32_t>(value) >> 24u);
+                result_bits[0] |= byte << (lane * 8u);
+            }
+        } else {
+            destination_length = source_length >= 4u ? 2u : 1u;
+            for (std::uint32_t out = 0u; out < destination_length; ++out) {
+                for (std::uint32_t half = 0u; half < 2u; ++half) {
+                    const std::int32_t value = lanes[out * 2u + half];
+                    const std::uint32_t bits = operation == 2u
+                        ? (value < 0 ? 0u : static_cast<std::uint32_t>(value >> 15) & 0xFFFFu)
+                        : (static_cast<std::uint32_t>(value) >> 16u);
+                    result_bits[out] |= bits << (half * 16u);
+                }
+            }
+        }
+        float result[4]{};
+        for (std::uint32_t lane = 0u; lane < destination_length; ++lane)
+            result[lane] = std::bit_cast<float>(result_bits[lane]);
+        write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
+    }
+
     template <std::uint32_t DestinationScalarRegister, std::uint32_t SourceRegister,
               std::uint32_t TargetRegister, std::uint32_t Length>
     PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_vdot_ct() noexcept {
