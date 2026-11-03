@@ -1,7 +1,8 @@
 #pragma once
 
-// InterruptManager HLEs (sub-interrupt handlers) for the per-game hosts, and
-// the one interrupt bring-up delivers: vblank (interrupt 30). Copied from both
+// InterruptManager HLEs (sub-interrupt handlers) for the per-game hosts, the
+// sceKernelSetAlarm family, and the one interrupt bring-up delivers: vblank
+// (interrupt 30). Copied from both
 // games' main.cpp, which came from vcs_profile.cpp 1285-1294, 6739-6803.
 
 #include "psprecomp/runtime.hpp"
@@ -19,5 +20,12 @@ void install_interrupts(psprecomp::Runtime &runtime);
 // time, and then this returns false: count the frame and wait as usual.
 // (PW's frame limiter waits for a counter its vblank handler increments.)
 bool deliver_vblank_interrupt(psprecomp::AllegrexContext &ctx);
+
+// Call at the start of a wait HLE that knows how long it lasts (DelayThread,
+// blocking audio output): virtual time moves on by elapsed_us, and due alarm
+// handlers (sceKernelSetAlarm, also run on vblank deliveries) start as guest
+// code. Same contract as above: true = return at once, the import runs again,
+// and the second time this returns false.
+bool deliver_alarms(psprecomp::AllegrexContext &ctx, std::uint64_t elapsed_us);
 
 } // namespace psphost

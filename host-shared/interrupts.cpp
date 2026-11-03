@@ -24,6 +24,29 @@ std::map<std::uint64_t, SubInterruptRecord> sub_interrupts;
 // Threads whose vblank handlers already ran for the vblank-wait call they're re-entering.
 std::unordered_set<std::int32_t> vblank_delivered;
 
+// sceKernelSetAlarm: a handler(common) due after N microseconds. Bring-up runs
+// far slower than a PSP, so time is virtual: it moves on vblank deliveries (one
+// frame) and on waits that say how long they last (deliver_alarms).
+// BRINGUP: periodic with the first interval. A PSP re-arms the alarm with the
+// handler's return value (0 = stop), which a guest call chain does not hand
+// back; BBS's Sd:: timers stopped after one tick when this was one-shot (11/03).
+struct Alarm {
+    std::uint64_t due_us{};
+    std::uint64_t interval_us{};
+    std::uint32_t handler{};
+    std::uint32_t common{};
+};
+// Threads whose alarm handlers already ran for the wait call they're re-entering.
+std::unordered_set<std::int32_t> alarm_delivered;
+constexpr std::uint64_t kVblankUs = 16683u;
+std::uint64_t virtual_us = 0u;
+// The vblank interrupt follows the (virtual) clock, as on a PSP, not only the vblank-wait HLEs: BBS's FlipThread is
+// woken by its vblank handler while no thread waits for vblank (user_main waits on a semaphore FlipThread signals),
+// so with vblank tied to waits alone the game never flipped a frame (11/03).
+std::uint64_t next_vblank_us = kVblankUs;
+std::map<std::int32_t, Alarm> alarms;
+std::int32_t next_alarm_uid = 0xA00;   // clear of the per-game uid ranges (0x500-0x9FF)
+
 std::uint64_t key(std::uint32_t interrupt_number, std::uint32_t sub_number) {
     return (static_cast<std::uint64_t>(interrupt_number) << 32u) | sub_number;
 }
@@ -34,12 +57,68 @@ bool diag_enabled() {
     return enabled;
 }
 
+// Moves virtual time on and appends the handlers of the alarms now due,
+// re-arming each for its next period.
+void collect_due_alarms(std::uint64_t elapsed_us, std::vector<GuestCall> &calls) {
+    virtual_us += elapsed_us;
+    for (auto &[uid, alarm] : alarms) {
+        if (alarm.due_us > virtual_us) continue;
+        // An alarm handler is called as handler(common).
+        calls.push_back(GuestCall{alarm.handler, alarm.common, 0u, 0u});
+        if (diag_enabled()) std::cerr << "[intr] alarm uid=" << uid << " fires\n";
+        alarm.due_us = virtual_us + alarm.interval_us;
+    }
+}
+
+// Appends the enabled vblank sub-interrupt handlers and starts the next frame's period.
+void collect_vblank_handlers(std::vector<GuestCall> &calls) {
+    for (auto &[k, record] : sub_interrupts) {
+        if ((k >> 32u) != kVblankInterrupt || !record.enabled) continue;
+        record.occurred = true;
+        // A sub-interrupt handler is called as handler(sub_number, argument).
+        calls.push_back(GuestCall{record.handler, static_cast<std::uint32_t>(k & 0xFFFFFFFFu), record.argument, 0u});
+    }
+    next_vblank_us = virtual_us + kVblankUs;
+}
+
 } // namespace
 
 void install_interrupts(psprecomp::Runtime &runtime) {
     sub_interrupts.clear();
     vblank_delivered.clear();
+    alarms.clear();
+    alarm_delivered.clear();
+    virtual_us = 0u;
+    next_vblank_us = kVblankUs;
     install_guest_calls(runtime);
+    const auto set_alarm = [](std::uint64_t delay_us, std::uint32_t handler, std::uint32_t common,
+                              psprecomp::AllegrexContext &ctx) {
+        if (handler == 0u) { ctx.set_gpr(2u, 0x800200D3u); return; }   // illegal address
+        const std::int32_t uid = next_alarm_uid++;
+        // A zero interval would fire on every delivery; a PSP alarm is at least one tick.
+        const std::uint64_t interval = delay_us == 0u ? 1u : delay_us;
+        alarms.emplace(uid, Alarm{virtual_us + delay_us, interval, handler, common});
+        if (diag_enabled())
+            std::cerr << "[intr] alarm uid=" << uid << " in=" << delay_us << "us handler="
+                      << psprecomp::hex32(handler) << "\n";
+        ctx.set_gpr(2u, static_cast<std::uint32_t>(uid));
+    };
+    runtime.register_hle("ThreadManForUser", 0x6652B8CAu,   // sceKernelSetAlarm(usec, handler, common)
+        [set_alarm](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            set_alarm(ctx.gpr[4u], ctx.gpr[5u], ctx.gpr[6u], ctx);
+        });
+    runtime.register_hle("ThreadManForUser", 0xB2C25152u,   // sceKernelSetSysClockAlarm(SceKernelSysClock *, handler, common)
+        [set_alarm](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            if (!rt.memory().contains(ctx.gpr[4u], 8u)) { ctx.set_gpr(2u, 0x800200D3u); return; }
+            const std::uint64_t usec = rt.memory().load32(ctx.gpr[4u]) |
+                                       (static_cast<std::uint64_t>(rt.memory().load32(ctx.gpr[4u] + 4u)) << 32u);
+            set_alarm(usec, ctx.gpr[5u], ctx.gpr[6u], ctx);
+        });
+    runtime.register_hle("ThreadManForUser", 0x7E65B999u,   // sceKernelCancelAlarm(uid)
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const auto uid = static_cast<std::int32_t>(ctx.gpr[4u]);
+            ctx.set_gpr(2u, alarms.erase(uid) == 1u ? 0u : 0x800201A0u);   // unknown alarm id
+        });
     runtime.register_hle("InterruptManager", 0xCA04A2B9u,   // sceKernelRegisterSubIntrHandler
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t interrupt_number = ctx.gpr[4u];
@@ -102,17 +181,26 @@ bool deliver_vblank_interrupt(psprecomp::AllegrexContext &ctx) {
     const std::int32_t uid = psprecomp::runtime_thread_uid();
     if (vblank_delivered.erase(uid) != 0u) return false;   // second entry: handlers already ran
     std::vector<GuestCall> calls;
-    for (auto &[k, record] : sub_interrupts) {
-        if ((k >> 32u) != kVblankInterrupt || !record.enabled) continue;
-        record.occurred = true;
-        // A sub-interrupt handler is called as handler(sub_number, argument).
-        calls.push_back(GuestCall{record.handler, static_cast<std::uint32_t>(k & 0xFFFFFFFFu), record.argument, 0u});
-    }
+    collect_due_alarms(kVblankUs, calls);
+    collect_vblank_handlers(calls);
     if (calls.empty()) return false;
     vblank_delivered.insert(uid);
     // Resume at the same import (ctx.pc is still the import wrapper's address),
     // so the vblank-wait HLE runs again and does the wait.
     const psprecomp::AllegrexContext resume = ctx;
+    run_guest_calls(ctx, resume, std::move(calls));
+    return true;
+}
+
+bool deliver_alarms(psprecomp::AllegrexContext &ctx, std::uint64_t elapsed_us) {
+    const std::int32_t uid = psprecomp::runtime_thread_uid();
+    if (alarm_delivered.erase(uid) != 0u) return false;    // second entry: handlers already ran
+    std::vector<GuestCall> calls;
+    collect_due_alarms(elapsed_us, calls);
+    if (virtual_us >= next_vblank_us) collect_vblank_handlers(calls);   // (at most one frame's handlers per wait)
+    if (calls.empty()) return false;
+    alarm_delivered.insert(uid);
+    const psprecomp::AllegrexContext resume = ctx;           // re-enter the same import
     run_guest_calls(ctx, resume, std::move(calls));
     return true;
 }
