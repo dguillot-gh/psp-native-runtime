@@ -12,6 +12,9 @@ namespace vcs {
 enum class GeGpuBackendKind : std::uint8_t {
     Software,
     DirectX12,
+    // Ported from lcs-recomp (2026-11-16); compiled instead of the DX12 backend when
+    // VCS_VULKAN_GE_BACKEND is defined (Android, or a Windows build that asks for it).
+    Vulkan,
 };
 
 struct GeGpuDrawDescriptor {

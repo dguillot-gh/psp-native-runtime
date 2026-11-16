@@ -298,11 +298,16 @@ void apply_rendering_key(VcsConfiguration &config, const std::string &key,
         else if (backend == "directx12" || backend == "dx12" || backend == "d3d12" || backend == "gpu")
             config.rendering.backend = RenderingBackend::DirectX12;
         else if (backend == "vulkan") {
+#if defined(VCS_VULKAN_GE_BACKEND)
+            // 2026-11-16: the lcs-recomp Vulkan backend is back for Android (and opt-in Windows builds).
+            config.rendering.backend = RenderingBackend::Vulkan;
+#else
             // Stage 44 removes Vulkan from the Windows runtime. Keep the old
             // spelling as a migration alias so an existing INI does not silently
             // fall back to the CPU renderer.
             config.rendering.backend = RenderingBackend::DirectX12;
             warning(config, line, "Rendering.Backend=Vulkan is deprecated; using DirectX12");
+#endif
         } else
             warning(config, line, "Rendering.Backend expects Software or DirectX12");
         return;
@@ -767,8 +772,9 @@ void initialize_vcs_configuration(const std::filesystem::path &executable_direct
     }
     if (std::getenv("PSPRECOMP_GE_BACKEND") == nullptr) {
         set_environment_value("PSPRECOMP_GE_BACKEND",
-                              config.rendering.backend == RenderingBackend::DirectX12
-                                  ? "directx12" : "software");
+                              config.rendering.backend == RenderingBackend::DirectX12 ? "directx12"
+                              : config.rendering.backend == RenderingBackend::Vulkan  ? "vulkan"
+                                                                                       : "software");
     }
     const InternalResolutionDimensions internal =
         resolve_internal_resolution(config.rendering);
@@ -841,6 +847,7 @@ const char *rendering_backend_name(RenderingBackend backend) noexcept {
     switch (backend) {
     case RenderingBackend::Software: return "Software";
     case RenderingBackend::DirectX12: return "DirectX 12";
+    case RenderingBackend::Vulkan: return "Vulkan";
     }
     return "Unknown";
 }

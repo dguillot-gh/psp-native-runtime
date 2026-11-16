@@ -33,4 +33,11 @@ void run_guest_calls(psprecomp::AllegrexContext &ctx, const psprecomp::AllegrexC
 
 [[nodiscard]] std::uint64_t guest_calls_run() noexcept;
 
+// True while the current PSP thread runs a guest-call chain (an interrupt
+// handler, alarm or GE callback). A PSP runs those to completion: a thread they
+// wake must not preempt them (BBS, 2026-11-16: the vblank handler's
+// WakeupThread(FlipThread) switched away mid-handler; its tail ran a frame
+// later and cleared the next frame's flip request, so FlipSema was never signalled).
+[[nodiscard]] bool in_guest_calls() noexcept;
+
 } // namespace psphost

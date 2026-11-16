@@ -44,6 +44,9 @@ std::uint64_t virtual_us = 0u;
 // woken by its vblank handler while no thread waits for vblank (user_main waits on a semaphore FlipThread signals),
 // so with vblank tied to waits alone the game never flipped a frame (11/03).
 std::uint64_t next_vblank_us = kVblankUs;
+// Vblanks so far (sceDisplayGetVcount): one per collect_vblank_handlers, i.e. per
+// virtual-clock frame and per vblank-wait delivery, whether or not a thread waits.
+std::uint64_t vblank_counter = 0u;
 std::map<std::int32_t, Alarm> alarms;
 std::int32_t next_alarm_uid = 0xA00;   // clear of the per-game uid ranges (0x500-0x9FF)
 
@@ -72,6 +75,7 @@ void collect_due_alarms(std::uint64_t elapsed_us, std::vector<GuestCall> &calls)
 
 // Appends the enabled vblank sub-interrupt handlers and starts the next frame's period.
 void collect_vblank_handlers(std::vector<GuestCall> &calls) {
+    ++vblank_counter;   // the count moves at the start of vblank, before the handlers run
     for (auto &[k, record] : sub_interrupts) {
         if ((k >> 32u) != kVblankInterrupt || !record.enabled) continue;
         record.occurred = true;
@@ -90,6 +94,7 @@ void install_interrupts(psprecomp::Runtime &runtime) {
     alarm_delivered.clear();
     virtual_us = 0u;
     next_vblank_us = kVblankUs;
+    vblank_counter = 0u;
     install_guest_calls(runtime);
     const auto set_alarm = [](std::uint64_t delay_us, std::uint32_t handler, std::uint32_t common,
                               psprecomp::AllegrexContext &ctx) {
@@ -176,6 +181,8 @@ void install_interrupts(psprecomp::Runtime &runtime) {
             ctx.set_gpr(2u, found != sub_interrupts.end() && found->second.occurred ? 1u : 0u);
         });
 }
+
+std::uint64_t vblank_count() { return vblank_counter; }
 
 bool deliver_vblank_interrupt(psprecomp::AllegrexContext &ctx) {
     const std::int32_t uid = psprecomp::runtime_thread_uid();

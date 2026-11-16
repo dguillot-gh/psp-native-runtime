@@ -1,6 +1,7 @@
 #include "ge_display.hpp"
 
 #include "ge_renderer.hpp"
+#include "ge_gpu_backend.hpp"
 #include "framebuffer_capture.hpp"
 #include "guest_calls.hpp"
 
@@ -608,6 +609,44 @@ void reset_ge_state() {                                              // 5303-531
 } // namespace
 
 const GeDisplayStats &ge_display_stats() noexcept { return g_stats; }
+
+void ge_display_present_gpu_frame(psprecomp::Runtime &runtime, std::uint32_t frame_buffer,
+                                  std::uint32_t stride, std::uint32_t pixel_format, std::uint64_t vblank) {
+    if (!vcs::ge_gpu_backend_active()) return;
+    vcs::ge_gpu_backend_set_display_framebuffer(frame_buffer);
+    if (!vcs::ge_gpu_backend_finish_color_frame(vblank)) return;
+    if (vcs::ge_gpu_backend_presents_directly()) return;   // the swapchain shows it
+    const std::span<const std::byte> rgba = vcs::ge_gpu_backend_game_frame_rgba();
+    const vcs::GeGpuBackendReport report = vcs::ge_gpu_backend_report();
+    const std::uint32_t source_width = report.offscreen_width;
+    const std::uint32_t source_height = report.offscreen_height;
+    if (rgba.empty() || source_width == 0u || source_height == 0u || stride < 480u || pixel_format > 3u ||
+        rgba.size() < static_cast<std::size_t>(source_width) * source_height * 4u)
+        return;
+    constexpr std::uint32_t kWidth = 480u, kHeight = 272u;
+    const std::uint32_t bytes_per_pixel = pixel_format == 3u ? 4u : 2u;
+    const std::uint32_t base = frame_buffer & 0x0FFFFFFFu;
+    if (!runtime.memory().contains(base, (stride * (kHeight - 1u) + kWidth) * bytes_per_pixel)) return;
+    for (std::uint32_t y = 0u; y < kHeight; ++y) {
+        // Point sampling at pixel centres: exact when the target is 480x272.
+        const std::uint32_t sy = std::min(source_height - 1u, (2u * y + 1u) * source_height / (2u * kHeight));
+        for (std::uint32_t x = 0u; x < kWidth; ++x) {
+            const std::uint32_t sx = std::min(source_width - 1u, (2u * x + 1u) * source_width / (2u * kWidth));
+            const std::byte *p = rgba.data() + (static_cast<std::size_t>(sy) * source_width + sx) * 4u;
+            const std::uint32_t r = std::to_integer<std::uint32_t>(p[0]), g = std::to_integer<std::uint32_t>(p[1]);
+            const std::uint32_t b = std::to_integer<std::uint32_t>(p[2]), a = std::to_integer<std::uint32_t>(p[3]);
+            const std::uint32_t address = base + (y * stride + x) * bytes_per_pixel;
+            switch (pixel_format) {
+            case 0u: runtime.memory().store16(address, static_cast<std::uint16_t>((r >> 3) | ((g >> 2) << 5) | ((b >> 3) << 11))); break;
+            case 1u: runtime.memory().store16(address, static_cast<std::uint16_t>((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a >> 7) << 15))); break;
+            case 2u: runtime.memory().store16(address, static_cast<std::uint16_t>((r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8) | ((a >> 4) << 12))); break;
+            default: runtime.memory().store32(address, r | (g << 8) | (b << 16) | (a << 24)); break;
+            }
+        }
+    }
+    vcs::capture_frame_if_requested(runtime.memory(), vcs::FramebufferDescription{
+        0x04000000u | (frame_buffer & 0x001FFFFFu), kWidth, kHeight, stride, pixel_format});
+}
 
 void install_ge_display(psprecomp::Runtime &runtime, GeDisplayOptions options) {
     g_options = std::move(options);

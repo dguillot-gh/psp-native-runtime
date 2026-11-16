@@ -81,4 +81,6 @@ void run_guest_calls(psprecomp::AllegrexContext &ctx, const psprecomp::AllegrexC
 
 std::uint64_t guest_calls_run() noexcept { return calls_run; }
 
+bool in_guest_calls() noexcept { return chains.contains(psprecomp::runtime_thread_uid()); }
+
 } // namespace psphost

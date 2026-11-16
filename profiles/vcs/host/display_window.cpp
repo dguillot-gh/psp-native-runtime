@@ -522,7 +522,8 @@ bool display_window_enabled() {
 void display_window_start() {
     if (!display_window_enabled()) return;
     ensure_window_started();
-    if (vcs_configuration().rendering.backend != RenderingBackend::DirectX12) return;
+    if (vcs_configuration().rendering.backend != RenderingBackend::DirectX12 &&
+        vcs_configuration().rendering.backend != RenderingBackend::Vulkan) return;
 
     WindowState &state = window_state();
     HWND window = state.window.load(std::memory_order_acquire);

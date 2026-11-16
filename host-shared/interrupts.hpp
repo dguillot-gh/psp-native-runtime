@@ -28,4 +28,10 @@ bool deliver_vblank_interrupt(psprecomp::AllegrexContext &ctx);
 // and the second time this returns false.
 bool deliver_alarms(psprecomp::AllegrexContext &ctx, std::uint64_t elapsed_us);
 
+// Vblanks delivered so far, for sceDisplayGetVcount: counts the virtual-clock
+// vblanks too, not only the vblank-wait HLEs. BBS's vblank handler 0x0880919C
+// compares GetVcount with the last flip's count and never woke FlipThread
+// again while the count only moved on waits nobody made (2026-11-16).
+std::uint64_t vblank_count();
+
 } // namespace psphost

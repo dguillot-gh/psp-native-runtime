@@ -39,4 +39,14 @@ struct GeDisplayStats {
 };
 [[nodiscard]] const GeDisplayStats &ge_display_stats() noexcept;
 
+// Call from sceDisplaySetFrameBuf (once per displayed frame). No-op unless a GPU
+// GE backend (Vulkan/DX12) is active. Then it tells the backend which buffer is
+// displayed, finishes the GPU frame (as vcs_profile.cpp does at vblank) and, when
+// the backend does not present to a window itself (CPU readback), writes the
+// readback into guest VRAM at `frame_buffer` in its PSP format/stride, scaled
+// to 480x272, and offers it to the frame dump. Without this the GPU picture never
+// reached guest VRAM and every dump was black (BBS, 2026-11-16).
+void ge_display_present_gpu_frame(psprecomp::Runtime &runtime, std::uint32_t frame_buffer,
+                                  std::uint32_t stride, std::uint32_t pixel_format, std::uint64_t vblank);
+
 } // namespace psphost

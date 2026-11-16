@@ -58,21 +58,43 @@ compile_one() {
 }
 export -f compile_one; export OUT CXX INC
 start=$(date +%s)
-xargs -P 12 -I{} bash -c 'compile_one "$@"' _ {} < "$list"
+xargs -P ${JOBS:-12} -I{} bash -c 'compile_one "$@"' _ {} < "$list"
 echo "generated: $(ls "$OUT"/gen/*.o | wc -l) objects in $(( $(date +%s) - start )) s"
 
+# GE_BACKEND=vulkan (2026-11-16): the Vulkan backend ported from lcs-recomp replaces DX12. Shaders are compiled
+# with the Android NDK's glslc; the import library is made from this PC's own vulkan-1.dll (no Vulkan SDK).
+GE_FILE=ge_gpu_backend_dx12.cpp; GE_LIBS="-ld3d12 -ldxgi -ld3dcompiler"
+if [ "${GE_BACKEND:-dx12}" = vulkan ]; then
+  NDK=${NDK:-${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME (or NDK) to an Android NDK r29: its glslc and Vulkan headers are used}}
+  BIN=$(dirname "$CXX")
+  mkdir -p "$OUT/vk/gen/vulkan" "$OUT/vk/inc" "$OUT/vk/lib"
+  [ -d "$OUT/vk/inc/vulkan" ] || cp -r "$NDK/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include/vulkan" \
+    "$NDK/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include/vk_video" "$OUT/vk/inc/"
+  PY=${PYTHON:-$R/../recomp-backups/tools-cache/python/tools/python.exe}
+  "$PY" -I "$(cygpath -w "$V/vulkan/embed_spirv.py")" "$(cygpath -w "$NDK/shader-tools/windows-x86_64/glslc.exe")" \
+    "$(cygpath -w "$V/vulkan")" "$(cygpath -w "$OUT/vk/gen/vulkan/ge_spv.hpp")" || echo "FAIL shaders"
+  if [ ! -f "$OUT/vk/lib/libvulkan-1.a" ]; then
+    (cd "$OUT/vk/lib" && "$BIN/gendef.exe" - /c/Windows/System32/vulkan-1.dll > vulkan-1.def 2>/dev/null &&
+     "$BIN/llvm-dlltool.exe" -m i386:x86-64 -d vulkan-1.def -l libvulkan-1.a) || echo "FAIL vulkan import lib"
+  fi
+  INC="$INC -DVCS_VULKAN_GE_BACKEND -I $OUT/vk/gen -isystem $OUT/vk/inc"
+  GE_FILE=ge_gpu_backend_vulkan.cpp; GE_LIBS="-L$OUT/vk/lib -lvulkan-1"
+  rm -f "$OUT/lib/ge_gpu_backend_dx12.o"
+else
+  rm -f "$OUT/lib/ge_gpu_backend_vulkan.o"
+fi
 for f in "$DIR"/host/*.cpp; do
   $CXX -std=c++20 -O1 -w -c $INC -I "$DIR/host" -I "$GEN" $DEFS $(for d in $EXTRA_DIRS; do echo -I "$d"; done) "$f" \
     -o "$OUT/host/$(basename "$f" .cpp).o" || echo "FAIL $f"
 done
 for f in "$H"/*.cpp "$V"/framebuffer_capture.cpp "$V"/vcs_config.cpp "$V"/vcs_fps_overlay.cpp "$V"/vcs_project2dfx.cpp \
-         "$V"/vcs_project2dfx_lights.cpp "$V"/vcs_draw_distance_patch.cpp "$V"/vcs_runtime_log.cpp "$V"/ge_gpu_backend_dx12.cpp \
+         "$V"/vcs_project2dfx_lights.cpp "$V"/vcs_draw_distance_patch.cpp "$V"/vcs_runtime_log.cpp "$V"/$GE_FILE \
          "$R"/psp-native-runtime/src/*.cpp; do
   $CXX -std=c++20 -O1 -w -c $INC "$f" -o "$OUT/lib/$(basename "$f" .cpp).o" || echo "FAIL $f"
 done
 sed 's/std::array<std::uint32_t, regs.size()> values{};/std::array<std::uint32_t, 23> values{};/' "$V/ge_renderer.cpp" > "$OUT/lib/ge_renderer_clang.cpp"
 $CXX -std=c++20 -O1 -w -c $INC "$OUT/lib/ge_renderer_clang.cpp" -o "$OUT/lib/ge_renderer.o"
 
-$CXX -std=c++20 -static "$OUT"/gen/*.o "$OUT"/host/*.o "$OUT"/lib/*.o -ld3d12 -ldxgi -ld3dcompiler \
+$CXX -std=c++20 -static "$OUT"/gen/*.o "$OUT"/host/*.o "$OUT"/lib/*.o $GE_LIBS \
   -Wl,--stack,268435456 -o "$OUT/$GAME.exe" 2>&1 | grep -E 'error|undefined|duplicate' | head -20
 ls -la "$OUT/$GAME.exe" 2>/dev/null | awk '{print "exe:", $5, "bytes"}'
