@@ -85,6 +85,34 @@ std::string reg(std::uint32_t index) {
     return "ctx.gpr[" + std::to_string(index) + "]";
 }
 
+
+// VFPU4 group 2 lane shuffles the decoder leaves as plain Vfpu (PPSSPP Int_Vsrt1-4 / Int_Vbfy): vsrt1 (op 0),
+// vsrt2 (1), vbfy1 (2), vbfy2 (3), vsrt3 (8), vsrt4 (9). Empty when the word is not one. BBS 0x08AF9950 vbfy1,
+// 2026-11-16.
+std::string emit_vfpu_shuffle(const psprecomp::DecodedInstruction &decoded) {
+    if (decoded.kind != psprecomp::OpcodeKind::Vfpu || (decoded.word >> 26u) != 0x34u ||
+        ((decoded.word >> 21u) & 31u) != 2u)
+        return {};
+    const char *expr = nullptr;
+    switch ((decoded.word >> 16u) & 31u) {
+    case 0u: expr = "d[0]=std::min(s[0],s[1]); d[1]=std::max(s[0],s[1]); d[2]=std::min(s[2],s[3]); d[3]=std::max(s[2],s[3]);"; break;
+    case 1u: expr = "d[0]=std::min(s[0],s[3]); d[1]=std::min(s[1],s[2]); d[2]=std::max(s[1],s[2]); d[3]=std::max(s[0],s[3]);"; break;
+    case 2u: expr = "d[0]=s[0]+s[1]; d[1]=s[0]-s[1]; d[2]=s[2]+s[3]; d[3]=s[2]-s[3];"; break;
+    case 3u: expr = "d[0]=s[0]+s[2]; d[1]=s[1]+s[3]; d[2]=s[0]-s[2]; d[3]=s[1]-s[3];"; break;
+    case 8u: expr = "d[0]=std::max(s[0],s[1]); d[1]=std::min(s[0],s[1]); d[2]=std::max(s[2],s[3]); d[3]=std::min(s[2],s[3]);"; break;
+    case 9u: expr = "d[0]=std::max(s[0],s[3]); d[1]=std::max(s[1],s[2]); d[2]=std::min(s[1],s[2]); d[3]=std::min(s[0],s[3]);"; break;
+    default: return {};
+    }
+    const std::uint32_t size_code = ((decoded.word >> 7u) & 1u) | (((decoded.word >> 15u) & 1u) << 1u);
+    const std::uint32_t length = size_code + 1u;
+    std::ostringstream out;
+    out << "    { float s[4]{}, d[4]{};\n"
+        << "      ctx.read_vfpu_vector_with_source_prefix(s, " << ((decoded.word >> 8u) & 0x7Fu) << "u, " << length << "u, 0u);\n"
+        << "      " << expr << "\n"
+        << "      ctx.write_vfpu_vector_with_destination_prefix(d, " << (decoded.word & 0x7Fu) << "u, " << length << "u); }\n";
+    return out.str();
+}
+
 std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t pc) {
     const auto imm = static_cast<std::int32_t>(d.immediate);
     const auto uimm = static_cast<std::uint16_t>(d.immediate);
@@ -800,6 +828,7 @@ std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t p
         break;
     }
     default:
+        if (const std::string shuffle = emit_vfpu_shuffle(d); !shuffle.empty()) { out << shuffle; break; }
         out << "    rt.unsupported(" << psprecomp::hex32(pc) << "u, " << psprecomp::hex32(d.word)
             << "u, \"" << cpp_escape(d.mnemonic) << " not lowered yet\"); return;\n";
         break;
@@ -1184,16 +1213,19 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                 break;
             }
 
-            if (decoded.kind == psprecomp::OpcodeKind::Syscall ||
+            const std::string vfpu_shuffle_code = emit_vfpu_shuffle(decoded);
+            const bool vfpu_shuffle = !vfpu_shuffle_code.empty();
+            body << vfpu_shuffle_code;
+            if (!vfpu_shuffle && (decoded.kind == psprecomp::OpcodeKind::Syscall ||
                 decoded.kind == psprecomp::OpcodeKind::Vfpu ||
-                decoded.kind == psprecomp::OpcodeKind::Unsupported) {
+                decoded.kind == psprecomp::OpcodeKind::Unsupported)) {
                 body << "    rt.unsupported(" << psprecomp::hex32(pc) << "u, "
                      << psprecomp::hex32(decoded.word) << "u, \""
                      << cpp_escape(decoded.mnemonic) << " not lowered yet\"); return;\n";
                 break;
             }
 
-            body << emit_regular(decoded, pc);
+            if (!vfpu_shuffle) body << emit_regular(decoded, pc);
             const std::uint32_t next = pc + 4u;
             if (!function.instructions.contains(next)) {
                 body << "    ctx.pc = " << psprecomp::hex32(next) << "u; return;\n";

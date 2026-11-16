@@ -2,6 +2,8 @@
 
 #include "psprecomp/decoder.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <deque>
@@ -323,6 +325,49 @@ std::map<std::uint32_t, std::string> collect_initial_seeds(const Elf32Image &elf
             const auto decoded = decode_allegrex(memory.load32(pc));
             if (decoded.kind != OpcodeKind::Jal) continue;
             add_seed(seeds, ranges, direct_jump_target(pc, decoded), "direct_jal_target");
+        }
+    }
+    // Opt-in (PSPRECOMP_SEED_PROLOGUES=1): every `addiu sp,sp,-N` right after a `jr ra` + delay slot (or
+    // padding) starts a function. For overlays whose entry points are only named by pointers in another
+    // executable, so nothing in this file leads to them. 2026-11-16.
+    // PSPRECOMP_EXTRA_SEEDS=<file>: hex addresses (one per line) that code outside this ELF calls, e.g. the
+    // overlays' calls back into the main executable (scripts/gen-overlays.sh writes them). 2026-11-16.
+    if (const char *extra = std::getenv("PSPRECOMP_EXTRA_SEEDS")) {
+        if (FILE *f = std::fopen(extra, "r")) {
+            char line[64];
+            while (std::fgets(line, sizeof line, f))
+                if (const auto value = std::strtoul(line, nullptr, 16); value != 0u)
+                    add_seed(seeds, ranges, static_cast<std::uint32_t>(value), "extra_seed_file");
+            std::fclose(f);
+        }
+    }
+    // Opt-in (PSPRECOMP_SEED_CODE_POINTERS=1): aligned words inside the executable ranges that point back into
+    // them. For images whose one section mixes code and data (BBS's overlays keep function tables beside their
+    // code), which the data-section scan below never reads. 2026-11-16.
+    if (std::getenv("PSPRECOMP_SEED_CODE_POINTERS") != nullptr) {
+        for (const auto &range : ranges)
+            for (std::uint32_t pc = range.start; pc + 4u <= range.end; pc += 4u)
+                if (const std::uint32_t v = memory.load32(pc); (v & 3u) == 0u)
+                    add_seed(seeds, ranges, v, "embedded_code_pointer");
+    }
+    if (std::getenv("PSPRECOMP_SEED_PROLOGUES") != nullptr) {
+        for (const auto &range : ranges) {
+            for (std::uint32_t pc = range.start + 8u; pc + 4u <= range.end; pc += 4u) {
+                // Any code right after an unconditional transfer + delay slot (plus nop padding): function
+                // starts, including leaves with no stack frame (`jr ra; nop`). A seed in the middle of a function
+                // (after an if/else `b`) only adds a harmless extra entry.
+                const std::uint32_t w = memory.load32(pc);
+                if (w == 0u) continue;
+                std::uint32_t back = pc - 4u;
+                while (back > range.start + 4u && memory.load32(back) == 0u) back -= 4u;  // nop padding
+                // Unconditional transfer (jr any, j, b / beq zero,zero) then its delay slot, e.g. `jr ra` or a `b .`
+                // spin at the end of the previous function.
+                const auto ends_flow = [](std::uint32_t c) {
+                    return (c & 0xFC1FFFFFu) == 0x00000008u || (c >> 26) == 2u || (c & 0xFFFF0000u) == 0x10000000u;
+                };
+                if (ends_flow(memory.load32(back - 4u)) || ends_flow(memory.load32(back)))
+                    add_seed(seeds, ranges, pc, "prologue_scan");
+            }
         }
     }
     collect_materialized_code_pointers(memory, ranges, seeds);

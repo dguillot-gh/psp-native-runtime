@@ -81,6 +81,9 @@ public:
     const NidRegistry &nids() const noexcept;
 
     void register_function(std::uint32_t address, RecompiledFunction function, std::string name);
+    // Drops every registered function in [start, end), so code compiled for a window's old contents cannot run
+    // against new ones (overlay swaps). 2026-11-16.
+    void unregister_functions(std::uint32_t start, std::uint32_t end);
     void register_hle(std::string library, std::uint32_t nid, HleFunction function);
     [[nodiscard]] bool has_function(std::uint32_t address) const;
     [[nodiscard]] std::size_t function_count() const noexcept;
@@ -381,6 +384,11 @@ void set_runtime_starvation_hook(RuntimeStarvationHook hook, std::uint64_t inter
 using RuntimePreDispatchHook = void (*)(Runtime &, AllegrexContext &, std::uint32_t dispatch_pc,
                                         std::int32_t dispatch_thread_uid);
 void set_runtime_pre_dispatch_hook(RuntimePreDispatchHook hook) noexcept;
+// Called when dispatch finds no function at an address (e.g. code an overlay loaded at run time). The hook may
+// register functions for it and return true to retry; false keeps the strict stop. Same lever as PortableKit's
+// set_runtime_missing_function_hook (portable-ops-native). 2026-11-16.
+using RuntimeMissingFunctionHook = bool (*)(Runtime &, std::uint32_t pc);
+void set_runtime_missing_function_hook(RuntimeMissingFunctionHook hook) noexcept;
 using RuntimePostDispatchHook = void (*)(Runtime &, AllegrexContext &, std::uint32_t dispatch_pc,
                                          std::int32_t dispatch_thread_uid);
 void set_runtime_post_dispatch_hook(RuntimePostDispatchHook hook) noexcept;
