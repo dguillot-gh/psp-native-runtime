@@ -99,6 +99,11 @@ struct GeGpuDrawDescriptor {
     std::uint32_t blend_fix_source{};
     std::uint32_t blend_fix_dest{};
     std::uint32_t color_write_mask{};
+    // Stencil (the PSP keeps it in the framebuffer's alpha bits): enable, op when the depth test passes
+    // (0 KEEP, 1 ZERO, 2 REPLACE, 3 INVERT, 4 INCR, 5 DECR) and reference value.
+    bool stencil_test_enabled{};
+    std::uint32_t stencil_zpass_op{};
+    std::uint32_t stencil_reference{};
     bool alpha_test_enabled{};
     std::uint32_t alpha_function{};
     std::uint32_t alpha_reference{};

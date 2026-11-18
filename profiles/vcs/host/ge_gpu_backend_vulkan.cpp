@@ -175,8 +175,11 @@ struct DrawUniforms {
     float color_add[4]{};
     std::uint32_t pixel0[4]{};
     std::uint32_t pixel1[4]{};
+    // Feedback draws: the texture's rectangle of the target's 480x272 canvas (u0, v0, du, dv; a negative size
+    // means repeat on that axis, else clamp), so UVs outside the texture don't read the rest of the target.
+    float uv_rect[4]{};
 };
-static_assert(sizeof(DrawUniforms) == 192u);
+static_assert(sizeof(DrawUniforms) == 208u);
 static_assert(offsetof(DrawUniforms, control) == 112u);
 static_assert(offsetof(DrawUniforms, pixel0) == 160u);
 
@@ -860,6 +863,38 @@ std::array<float, 4> scaled(const std::array<float, 4> &a, float sa,
     return {a[0] * sa + b[0] * sb, a[1] * sa + b[1] * sb, a[2] * sa + b[2] * sb, a[3] * sa + b[3] * sb};
 }
 
+std::size_t blend_variant(const GeGpuDrawDescriptor &draw) noexcept;
+bool pipeline_blends(const GeGpuDrawDescriptor &draw) noexcept;
+
+// The PSP keeps the stencil buffer in the framebuffer's alpha bits: a draw changes the target's alpha only through
+// its stencil op (or a clear with the alpha bit), never with the fragment's alpha. BBS marks glowing pixels with
+// stencil REPLACE 0x80 and everything else with 0x00, and its full-screen glow pass copies the frame weighted by
+// that alpha; writing fragment alpha made the whole opaque scene glow (a bright doubled "ghost"). 2026-11-18.
+// mode 0: the shader's alpha, 1: alpha left unchanged, 2: the constant `value` (0-255, in the target's precision).
+// PSPRECOMP_GE_FRAGMENT_ALPHA=1 restores the old behaviour (fragment alpha written everywhere).
+struct StencilAlpha {
+    std::uint32_t mode{};
+    std::uint32_t value{};
+    bool legacy{};
+};
+StencilAlpha stencil_alpha(const GeGpuDrawDescriptor &draw) noexcept {
+    static const bool fragment_alpha = std::getenv("PSPRECOMP_GE_FRAGMENT_ALPHA") != nullptr;
+    if (fragment_alpha) return {0u, 0u, true};
+    const std::uint32_t format = draw.framebuffer_format & 3u;
+    if (draw.clear_mode) return {draw.clear_alpha ? 0u : 1u, 0u};
+    if (format == 0u || !draw.stencil_test_enabled) return {1u, 0u};      // 565 has no stencil bits
+    if (((draw.color_write_mask >> 24u) & 0xFFu) == 0xFFu) return {1u, 0u};  // stencil writes masked
+    std::uint32_t value = 0u;
+    switch (draw.stencil_zpass_op & 7u) {
+    case 1u: value = 0u; break;
+    case 2u: value = draw.stencil_reference & 0xFFu; break;
+    default: return {1u, 0u};   // KEEP; INVERT/INCR/DECR are not modelled
+    }
+    if (format == 1u) value = (value & 0x80u) != 0u ? 255u : 0u;
+    else if (format == 2u) value = (value >> 4u) * 17u;
+    return {2u, value};
+}
+
 DrawUniforms make_uniforms(const Batch &batch, std::uint32_t logical_width, std::uint32_t logical_height,
                            bool sampled) noexcept {
     DrawUniforms constants{};
@@ -923,6 +958,12 @@ DrawUniforms make_uniforms(const Batch &batch, std::uint32_t logical_width, std:
     constants.pixel1[0] = draw.framebuffer_format & 3u;
     // 2*SRC_ALPHA source factor: premultiplied in the shader, blended with ONE (see generic_blend).
     constants.pixel1[1] = (draw.blend_enabled && !draw.clear_mode && (draw.blend_source_factor & 0xFu) == 6u) ? 2u : 0u;
+    // Alpha output (see stencil_alpha): 0 = fragment alpha unquantized (blending reads it), 2 = the constant in
+    // pixel1.w (only without blending; with blending the pipeline's alpha factors write it), 3 = clear: quantized.
+    const StencilAlpha sa = stencil_alpha(draw);
+    if (draw.clear_mode || sa.legacy) constants.pixel1[2] = 3u;
+    else if (sa.mode == 2u && !pipeline_blends(draw)) constants.pixel1[2] = 2u;
+    constants.pixel1[3] = sa.value;
     return constants;
 }
 
@@ -1022,7 +1063,22 @@ VkColorComponentFlags color_write_mask(const GeGpuDrawDescriptor &draw) noexcept
         const std::uint32_t byte = (draw.color_write_mask >> (channel * 8u)) & 0xFFu;
         if (byte != 0xFFu) mask |= static_cast<VkColorComponentFlags>(1u << channel);
     }
+    if (stencil_alpha(draw).mode == 1u) mask &= ~static_cast<VkColorComponentFlags>(VK_COLOR_COMPONENT_A_BIT);
     return mask;
+}
+
+// Whether the pipeline for this draw has blending on (the LCS variants or the generic translation).
+bool pipeline_blends(const GeGpuDrawDescriptor &draw) noexcept {
+    const std::size_t variant = blend_variant(draw);
+    return (variant != 0u && variant != 2u) || generic_blend(draw).enabled;
+}
+
+// With blending on, the stencil constant is written by the alpha blend factors: 0 -> ZERO/ZERO; any other value
+// -> the fragment alpha (ONE/ZERO), an approximation (BBS writes non-zero only without blending or with MAX).
+std::uint32_t stencil_alpha_blend_class(const GeGpuDrawDescriptor &draw) noexcept {
+    const StencilAlpha sa = stencil_alpha(draw);
+    if (sa.mode != 2u || !pipeline_blends(draw)) return 0u;
+    return sa.value == 0u ? 1u : 2u;
 }
 
 VkCompareOp depth_compare(std::uint32_t function) noexcept {
@@ -1048,6 +1104,7 @@ std::uint64_t pipeline_key(const GeGpuDrawDescriptor &draw, bool strip, bool cul
     key |= static_cast<std::uint64_t>(strip ? 1u : 0u) << 16u;
     key |= static_cast<std::uint64_t>(cull ? 1u : 0u) << 17u;
     key |= static_cast<std::uint64_t>(ccw ? 1u : 0u) << 18u;
+    key |= static_cast<std::uint64_t>(stencil_alpha_blend_class(draw) & 3u) << 20u;
     key |= static_cast<std::uint64_t>(generic_blend(draw).key) << 24u;   // 18 bits
     return key;
 }
@@ -1132,6 +1189,11 @@ VkPipeline pipeline_for(VulkanState &s, const GeGpuDrawDescriptor &draw, bool st
         blend.dstColorBlendFactor = g.dst;
         // The PSP's framebuffer alpha holds stencil and is not blended: keep the source alpha.
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    if (const std::uint32_t sa = stencil_alpha_blend_class(draw); sa != 0u) {
+        blend.srcAlphaBlendFactor = sa == 1u ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.alphaBlendOp = VK_BLEND_OP_ADD;
     }
@@ -3162,6 +3224,37 @@ void ge_gpu_backend_accumulate_color_triangles(const GeGpuDrawDescriptor &draw,
     // Sampling a render target: the game's texture covers only texture_width x texture_height of the target's
     // logical size (often a 512 stride), so scale the 0..1 UVs to that part (BBS's 128x128 shadow buffer).
     const TextureTarget feedback = find_texture_target(s, draw);
+    // PSPRECOMP_GE_FEEDBACK_LOG=<file>: when <file> appears, log the next 400 draws that sample or render into a
+    // non-display target, with their vertices, then delete it (diagnosis of BBS's glow/shadow passes). 2026-11-18.
+    {
+        static const char *feedback_log_file = std::getenv("PSPRECOMP_GE_FEEDBACK_LOG");
+        static long feedback_log_left = 0;
+        if (feedback_log_file != nullptr && feedback_log_left == 0) {
+            static auto next_check = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_check) {
+                next_check = now + std::chrono::milliseconds(500);
+                if (std::FILE *f = std::fopen(feedback_log_file, "r")) {
+                    std::fclose(f);
+                    std::remove(feedback_log_file);
+                    feedback_log_left = 400;
+                }
+            }
+        }
+        const std::uint32_t fb = draw.framebuffer_address & 0x001FFFF0u;
+        if (feedback_log_left > 0 && (feedback.target != nullptr || (fb != s.display_framebuffer && fb >= 0x88000u))) {
+            --feedback_log_left;
+            std::fprintf(stderr, "[fb-log] fb=%06X tex=%06X %ux%u tbw=%u fmt=%u hit=%d@%u,%u disp=%06X n=%zu:",
+                         fb, draw.texture_address & 0x001FFFFFu, draw.texture_width, draw.texture_height,
+                         draw.texture_buffer_width, draw.texture_format, feedback.target != nullptr ? 1 : 0,
+                         feedback.x, feedback.y, s.display_framebuffer, triangle_vertices.size());
+            for (std::size_t i = 0; i < triangle_vertices.size() && i < 12u; ++i)
+                std::fprintf(stderr, " (%.1f,%.1f|%.1f,%.1f,%.3f|%08X)", triangle_vertices[i].x, triangle_vertices[i].y,
+                             triangle_vertices[i].u, triangle_vertices[i].v, triangle_vertices[i].q,
+                             triangle_vertices[i].rgba);
+            std::fprintf(stderr, "\n");
+        }
+    }
     const std::uint32_t first = static_cast<std::uint32_t>(s.vertices.size());
     for (const GeGpuVertex &source : triangle_vertices) {
         UploadVertex vertex = make_upload_vertex(source);
@@ -3525,6 +3618,16 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             uniforms.uv[1] *= fv;
             uniforms.uv[2] = uniforms.uv[2] * fu + static_cast<float>(batch.feedback_x) / kReferenceWidth;
             uniforms.uv[3] = uniforms.uv[3] * fv + static_cast<float>(batch.feedback_y) / kReferenceHeight;
+        }
+        if (textured && batch.framebuffer_feedback && batch.draw.texture_width != 0u &&
+            batch.draw.texture_height != 0u && batch.feedback_x + batch.draw.texture_width <= kReferenceWidth &&
+            batch.feedback_y + batch.draw.texture_height <= kReferenceHeight) {
+            const float du = static_cast<float>(batch.draw.texture_width) / kReferenceWidth;
+            const float dv = static_cast<float>(batch.draw.texture_height) / kReferenceHeight;
+            uniforms.uv_rect[0] = static_cast<float>(batch.feedback_x) / kReferenceWidth;
+            uniforms.uv_rect[1] = static_cast<float>(batch.feedback_y) / kReferenceHeight;
+            uniforms.uv_rect[2] = batch.draw.texture_clamp_u ? du : -du;
+            uniforms.uv_rect[3] = batch.draw.texture_clamp_v ? dv : -dv;
         }
         std::memcpy(static_cast<std::byte *>(s.uniform_mapped) +
                         static_cast<std::size_t>(uniform_slot) * s.uniform_align,

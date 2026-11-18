@@ -336,7 +336,7 @@ bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
         else if (((command >= 0x42u && command <= 0x47u) || command == 0x4Cu || command == 0x4Du) &&
                  op != previous_command)
             ++ge_camera_state_revision;
-        if (command >= 0x2Au && command <= 0x3Fu)
+        if (command >= 0x2Au && command <= 0x41u)  // 0x40/0x41: texture-generation matrix (BBS shadow projection), was dropped. 2026-11-18
             vcs::update_ge_transform_state(ge_state.transform, command, data);
         ++list.executed_commands;
         ++commands_this_run;

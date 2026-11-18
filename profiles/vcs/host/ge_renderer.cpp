@@ -1562,6 +1562,29 @@ bool decode_vertex(const psprecomp::GuestMemory &memory, std::uint32_t address,
         vertex.u = stq.x * texture_width;
         vertex.v = stq.y * texture_height;
         vertex.q = stq.z;
+        // PSPRECOMP_GE_TGEN_LOG=<file>: when <file> appears, log 24 projected-UV vertices (source, texture matrix,
+        // result), then delete it. Diagnosis of BBS's shadow projection. 2026-11-18.
+        {
+            static const char *tgen_log_file = std::getenv("PSPRECOMP_GE_TGEN_LOG");
+            static int tgen_log_left = 0;
+            static std::uint32_t tgen_calls = 0u;
+            if (tgen_log_file != nullptr && tgen_log_left == 0 && (++tgen_calls & 0x3FFu) == 0u) {
+                if (std::FILE *f = std::fopen(tgen_log_file, "r")) {
+                    std::fclose(f);
+                    std::remove(tgen_log_file);
+                    tgen_log_left = 24;
+                }
+            }
+            if (tgen_log_left > 0) {
+                --tgen_log_left;
+                const auto &m = transform.texture;
+                std::fprintf(stderr, "[tgen] src=%u in=(%.3f,%.3f,%.3f) stq=(%.3f,%.3f,%.3f) m=[%.3f %.3f %.3f | %.3f %.3f "
+                             "%.3f | %.3f %.3f %.3f | %.3f %.3f %.3f] cursor=%u tex=%06X\n",
+                             uv_generation_source, source.x, source.y, source.z, stq.x, stq.y, stq.z, m[0], m[1], m[2],
+                             m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], transform.texture_cursor,
+                             data24(commands[0xA0u]));
+            }
+        }
     } else if (uv_generation == 2u) {
         const std::uint32_t shade = data24(commands[0xC1u]);
         const std::uint32_t light_s = shade & 3u;
@@ -4153,6 +4176,9 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             gpu_draw.blend_fix_dest = data24(commands[0xE1u]) & 0x00FFFFFFu;
             gpu_draw.color_write_mask = data24(commands[0xE8u]) |
                 ((data24(commands[0xE9u]) & 0xFFu) << 24u);
+            gpu_draw.stencil_test_enabled = (data24(commands[0x24u]) & 1u) != 0u;
+            gpu_draw.stencil_zpass_op = (data24(commands[0xDDu]) >> 16u) & 7u;
+            gpu_draw.stencil_reference = (data24(commands[0xDCu]) >> 8u) & 0xFFu;
             const std::uint32_t alpha_test = data24(commands[0xDBu]);
             gpu_draw.alpha_test_enabled = (data24(commands[0x22u]) & 1u) != 0u;
             gpu_draw.alpha_function = alpha_test & 7u;
@@ -4287,11 +4313,13 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 log_this = now < window_end;
             }
             if (log_this || capture_left != 0u) {
-                char line[512];
+                char line[768];
                 std::snprintf(line, sizeof line,
                     "[draw] prim=%u n=%u thr=%d tex=%d fmt=%u %ux%u addr=%08X sw=%d tfunc=%u alpha=%d sig=%016llX "
                     "clut=%08X cfmt=%u cshift=%u cmask=%u cstart=%u "
-                    "blend=%d eq=%u src=%u dst=%u fog=%d atest=%d ztest=%d zwrite=%d clear=%d fb=%08X\n",
+                    "blend=%d eq=%u src=%u dst=%u fog=%d atest=%d ztest=%d zwrite=%d clear=%d fb=%08X "
+                    "tbw=%u fbw=%u ffmt=%u fixa=%06X fixb=%06X clamp=%d%d uvgen=%u sc=%d,%d,%d,%d "
+                    "sten=%u sfunc=%06X sop=%06X cmask=%08X clr=%03X\n",
                     gpu_draw.primitive, gpu_draw.vertex_count, gpu_draw.through ? 1 : 0,
                     gpu_draw.texture_enabled ? 1 : 0, gpu_draw.texture_format, gpu_draw.texture_width,
                     gpu_draw.texture_height, gpu_draw.texture_address, gpu_draw.texture_swizzled ? 1 : 0,
@@ -4302,7 +4330,15 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                     gpu_draw.blend_enabled ? 1 : 0, gpu_draw.blend_equation, gpu_draw.blend_source_factor,
                     gpu_draw.blend_dest_factor, gpu_draw.fog_enabled ? 1 : 0, gpu_draw.alpha_test_enabled ? 1 : 0,
                     gpu_draw.depth_test_enabled ? 1 : 0, gpu_draw.depth_write_enabled ? 1 : 0,
-                    gpu_draw.clear_mode ? 1 : 0, gpu_draw.framebuffer_address);
+                    gpu_draw.clear_mode ? 1 : 0, gpu_draw.framebuffer_address,
+                    gpu_draw.texture_buffer_width, gpu_draw.framebuffer_stride, gpu_draw.framebuffer_format,
+                    gpu_draw.blend_fix_source & 0xFFFFFFu, gpu_draw.blend_fix_dest & 0xFFFFFFu,
+                    gpu_draw.texture_clamp_u ? 1 : 0, gpu_draw.texture_clamp_v ? 1 : 0,
+                    data24(commands[0xC0u]) & 3u, static_cast<int>(gpu_draw.scissor_x0),
+                    static_cast<int>(gpu_draw.scissor_y0), static_cast<int>(gpu_draw.scissor_x1),
+                    static_cast<int>(gpu_draw.scissor_y1),
+                    data24(commands[0x24u]) & 1u, data24(commands[0xDCu]), data24(commands[0xDDu]),
+                    gpu_draw.color_write_mask, data24(commands[0xD3u]) & 0xFFFu);
                 if (log_this) std::fputs(line, stderr);
                 if (capture_left != 0u && capture_file != nullptr) {
                     std::fputs(line, capture_file);

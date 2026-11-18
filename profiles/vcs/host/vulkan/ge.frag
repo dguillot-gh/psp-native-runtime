@@ -18,6 +18,7 @@ layout(std140, set = 0, binding = 0) uniform DrawUniforms {
     vec4 colorAdd;
     uvec4 pixel0;
     uvec4 pixel1;
+    vec4 uvRect;
 } u;
 
 layout(set = 0, binding = 1) uniform sampler2D sourceTexture;
@@ -101,7 +102,18 @@ void main() {
     vec4 color = clamp(vColor, 0.0, 1.0);
     if (textureControl.w != 0u) {
         float q = abs(vQ) < 1.0e-20 ? 1.0 : vQ;
-        vec4 texel = texture(sourceTexture, vUv / q);
+        vec2 uv = vUv / q;
+        // Feedback draws sample one rectangle of a render target: clamp or repeat inside it, as the GE does
+        // inside the texture (BBS's projected shadow reaches far outside its 128x128 buffer). 2026-11-18.
+        if (u.uvRect.z != 0.0) {
+            vec2 size = abs(u.uvRect.zw);
+            vec2 rel = (uv - u.uvRect.xy) / size;
+            vec2 inset = 0.5 / (size * vec2(textureSize(sourceTexture, 0)));
+            rel.x = u.uvRect.z < 0.0 ? fract(rel.x) : clamp(rel.x, inset.x, 1.0 - inset.x);
+            rel.y = u.uvRect.w < 0.0 ? fract(rel.y) : clamp(rel.y, inset.y, 1.0 - inset.y);
+            uv = u.uvRect.xy + rel * size;
+        }
+        vec4 texel = texture(sourceTexture, uv);
         color = applyTextureFunction(color, texel, textureControl, textureEnv);
     }
     if (fogControl.w != 0u) {
@@ -116,5 +128,11 @@ void main() {
     // PSP blend source factor 2*SRC_ALPHA (BBS hit sparks / glows): Vulkan has no doubled factor, so the shader
     // premultiplies here and the pipeline blends with source factor ONE (pixel1.y == 2). 2026-11-18.
     if (u.pixel1.y == 2u) color.rgb *= 2.0 * color.a;
-    outColor = quantizeFramebuffer(color, u.pixel1.x);
+    vec4 quantized = quantizeFramebuffer(color, u.pixel1.x);
+    // Alpha (pixel1.z, see stencil_alpha in ge_gpu_backend_vulkan.cpp): the target's alpha is the PSP stencil, so
+    // blending must see the unquantized fragment alpha (a 5551 target rounded every 50% blend to 0 or 1); 2 = the
+    // stencil constant in pixel1.w; 3 = clear / legacy: the format-quantized alpha. 2026-11-18.
+    if (u.pixel1.z == 2u) quantized.a = float(u.pixel1.w) / 255.0;
+    else if (u.pixel1.z != 3u) quantized.a = clamp(color.a, 0.0, 1.0);
+    outColor = quantized;
 }

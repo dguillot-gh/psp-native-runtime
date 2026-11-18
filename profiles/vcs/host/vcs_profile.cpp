@@ -4342,10 +4342,12 @@ bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
         else if (((command >= 0x42u && command <= 0x47u) ||
                   command == 0x4Cu || command == 0x4Du) && op != previous_command)
             ++ge_camera_state_revision;
-        // Only matrix/morph commands 0x2A..0x3F are consumed here. Avoid a
+        // Only matrix/morph commands 0x2A..0x41 are consumed here. Avoid a
         // function call + switch for the much larger population of unrelated
-        // GE state commands on every display-list word.
-        if (command >= 0x2Au && command <= 0x3Fu)
+        // GE state commands on every display-list word. 0x40/0x41 (texture-
+        // generation matrix) were left out, so projected UVs used identity:
+        // BBS's shadow projection landed nowhere. 2026-11-18.
+        if (command >= 0x2Au && command <= 0x41u)
             update_ge_transform_state(ge_state.transform, command, data);
         if (ge_histogram) ++list.histogram[command];
         ++list.executed_commands;
