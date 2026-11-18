@@ -88,7 +88,7 @@ for f in "$DIR"/host/*.cpp; do
     -o "$OUT/host/$(basename "$f" .cpp).o" || echo "FAIL $f"
 done
 for f in "$H"/*.cpp "$V"/framebuffer_capture.cpp "$V"/vcs_config.cpp "$V"/vcs_fps_overlay.cpp "$V"/vcs_project2dfx.cpp \
-         "$V"/vcs_project2dfx_lights.cpp "$V"/vcs_draw_distance_patch.cpp "$V"/vcs_runtime_log.cpp "$V"/$GE_FILE \
+         "$V"/vcs_project2dfx_lights.cpp "$V"/vcs_draw_distance_patch.cpp "$V"/vcs_runtime_log.cpp "$V"/texture_replacer.cpp "$V"/$GE_FILE \
          "$R"/psp-native-runtime/src/*.cpp; do
   $CXX -std=c++20 -O1 -w -c $INC "$f" -o "$OUT/lib/$(basename "$f" .cpp).o" || echo "FAIL $f"
 done

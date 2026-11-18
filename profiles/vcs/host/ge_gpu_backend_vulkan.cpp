@@ -8,6 +8,7 @@
 
 #include "vcs_config.hpp"
 #include "vcs_runtime_log.hpp"
+#include "texture_replacer.hpp"
 #include "vulkan/ge_spv.hpp"
 
 #if defined(_WIN32)
@@ -242,6 +243,9 @@ struct Texture {
     GpuImage gpu{};
     std::vector<std::byte> rgba8;
     std::uint32_t mip_levels{1u};
+    // Uploaded larger than its GE size: a texture-pack replacement (texture_replacer.cpp). Sampled linearly with
+    // its own mip chain, since point-sampling a 3-4x image into the PSP-size target gives hard stair-steps.
+    bool upscaled{};
     bool dirty{};
     std::uint64_t signature_epoch{};
     std::uint64_t last_used_epoch{};
@@ -287,6 +291,9 @@ struct VulkanState {
     float max_sampler_anisotropy{1.0f};
     float max_sampler_lod_bias{2.0f};
     std::unordered_map<std::uint64_t, Texture> textures{};
+    // Images replaced by a different-size upload (texture pack on/off, pack hit after a miss). Destroyed two
+    // frames later, once no submitted command buffer can still use them.
+    std::vector<std::pair<std::uint64_t, GpuImage>> retired_images{};
     std::unordered_map<std::uint32_t, Target> targets{};
     std::vector<Staging> staging;
     std::vector<UploadVertex> vertices;
@@ -394,6 +401,7 @@ std::uint64_t texture_key(const GeGpuDrawDescriptor &draw) noexcept {
     key = hash_mix(key, draw.texture_selected_level);
     key = hash_mix(key, static_cast<std::uint64_t>(draw.texture_clamp_u));
     key = hash_mix(key, static_cast<std::uint64_t>(draw.texture_clamp_v));
+    key = hash_mix(key, texrepl::generation());
     return key;
 }
 
@@ -544,12 +552,12 @@ float sampler_lod_bias(const VulkanState &s, const GeGpuDrawDescriptor &draw) no
     return std::clamp(bias, -limit, limit);
 }
 
-VkSampler make_sampler(VulkanState &s, const GeGpuDrawDescriptor &draw) {
+VkSampler make_sampler(VulkanState &s, const GeGpuDrawDescriptor &draw, bool upscaled = false) {
     VkSamplerCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    info.magFilter = draw.texture_mag_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.minFilter = draw.texture_min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.mipmapMode = draw.texture_mipmap_enabled && draw.texture_mipmap_linear
+    info.magFilter = draw.texture_mag_linear || upscaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info.minFilter = draw.texture_min_linear || upscaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    info.mipmapMode = (draw.texture_mipmap_enabled && draw.texture_mipmap_linear) || upscaled
         ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     info.addressModeU = draw.texture_clamp_u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
                                              : VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -1177,7 +1185,7 @@ bool upload_texture(VulkanState &s, Texture &texture, std::string &error) {
     const std::uint32_t height = texture.gpu.height;
     if (width == 0u || height == 0u || texture.rgba8.empty()) return false;
     if (texture.gpu.image == VK_NULL_HANDLE) {
-        texture.gpu.sampler = make_sampler(s, texture.descriptor);
+        texture.gpu.sampler = make_sampler(s, texture.descriptor, texture.upscaled);
         if (!create_image(s, texture.gpu, width, height, texture.mip_levels, VK_FORMAT_R8G8B8A8_UNORM,
                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                           VK_IMAGE_ASPECT_COLOR_BIT, error))
@@ -1238,9 +1246,15 @@ bool prepare_texture(VulkanState &s, const GeGpuDrawDescriptor &draw, std::uint3
     if (width == 0u || height == 0u || rgba.empty() || mips == 0u) return false;
     const std::uint64_t key = texture_key(draw);
     Texture &texture = s.textures[key];
+    if (texture.gpu.image != VK_NULL_HANDLE &&
+        (texture.gpu.width != width || texture.gpu.height != height || texture.mip_levels != mips)) {
+        s.retired_images.emplace_back(s.frame_epoch, texture.gpu);
+        texture.gpu = GpuImage{};
+    }
     texture.descriptor = draw;
     texture.rgba8 = std::move(rgba);
     texture.mip_levels = mips;
+    texture.upscaled = width > draw.texture_width || height > draw.texture_height;
     texture.gpu.width = width;
     texture.gpu.height = height;
     texture.dirty = true;
@@ -2188,6 +2202,14 @@ bool complete_pending_submit(VulkanState &s, bool &copied) noexcept {
         log_frame_failure(s, "vkQueueWaitIdle", waited);
         return false;
     }
+    for (auto it = s.retired_images.begin(); it != s.retired_images.end();) {
+        if (it->first + 2u <= s.frame_epoch) {
+            destroy_image(s, it->second);
+            it = s.retired_images.erase(it);
+        } else {
+            ++it;
+        }
+    }
     if (s.pending_readback && s.readback_mapped != nullptr && s.pending_readback_bytes != 0u) {
         s.frame_rgba.resize(s.pending_readback_bytes);
         std::memcpy(s.frame_rgba.data(), s.readback_mapped, s.pending_readback_bytes);
@@ -2303,6 +2325,8 @@ void destroy_backend(VulkanState &s) noexcept {
     s.targets.clear();
     for (auto &entry : s.textures) destroy_image(s, entry.second.gpu);
     s.textures.clear();
+    for (auto &entry : s.retired_images) destroy_image(s, entry.second);
+    s.retired_images.clear();
     destroy_image(s, s.white.gpu);
     for (auto &entry : s.sampler_cache) {
         if (entry.second != VK_NULL_HANDLE) vkDestroySampler(s.device, entry.second, nullptr);

@@ -136,6 +136,7 @@ set(VCS_HOST_SOURCES
     host/vcs_runtime_log.cpp
     ${VCS_HDR_POST_SOURCE}
     host/ge_renderer.cpp
+    host/texture_replacer.cpp
     ${VCS_GPU_BACKEND_SOURCE}
     host/dx12_presenter.cpp
 )

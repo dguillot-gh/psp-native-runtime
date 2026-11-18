@@ -3,6 +3,7 @@
 #include "vcs_config.hpp"
 #include "vcs_project2dfx.hpp"
 #include "vcs_fps_overlay.hpp"
+#include "texture_replacer.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -4407,6 +4408,30 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         PhaseTimer texture_timer(g_ge_texture_upload_ns);
         const bool framebuffer_feedback =
             ge_gpu_backend_is_framebuffer_feedback_texture(gpu_draw);
+        // PPSSPP-style texture pack (texture_replacer.cpp): on a key hit, upload the pack's image instead.
+        if (!framebuffer_feedback && texrepl::active()) {
+            texrepl::TextureInfo info{};
+            info.address = gpu_draw.texture_address;
+            info.buffer_width = data24(commands[0xA8u]) & 0x7FFu;
+            info.width_log2 = data24(commands[0xB8u]) & 0xFu;
+            info.height_log2 = (data24(commands[0xB8u]) >> 8u) & 0xFu;
+            info.format = gpu_draw.texture_format;
+            info.swizzled = gpu_draw.texture_swizzled;
+            info.clut_format_word = 0xC5000000u | data24(commands[0xC5u]);
+            info.clut_address = gpu_draw.clut_address;
+            const std::uint32_t clut_load = data24(commands[0xC4u]);
+            info.clut_load_bytes = (clut_load & 0x7Fu) == 0x40u ? 0x40u * 32u : (clut_load & 0x3Fu) * 32u;
+            const auto replacement = texrepl::lookup(info, [&memory](std::uint32_t address, std::size_t length) {
+                return static_cast<const std::uint8_t *>(memory.raw_pointer(address, length));
+            });
+            if (replacement) {
+                (void)ge_gpu_backend_upload_decoded_texture_chain_packed(
+                    gpu_draw, replacement->width, replacement->height, replacement->mip_levels,
+                    std::vector<std::byte>(replacement->rgba8.begin(), replacement->rgba8.end()));
+                goto texture_ready;
+            }
+        }
+        {
         const std::uint32_t level_count = framebuffer_feedback ? 1u :
             (gpu_draw.texture_mipmap_enabled
                 ? std::min<std::uint32_t>(8u, gpu_draw.texture_max_level + 1u) : 1u);
@@ -4445,6 +4470,8 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         } else {
             (void)ge_gpu_backend_upload_decoded_texture(gpu_draw, 0u, 0u, {});
         }
+        }
+        texture_ready:;
     }
 
     // Hardware-transform frontend. The CPU still decodes
