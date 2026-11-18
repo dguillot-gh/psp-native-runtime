@@ -34,4 +34,16 @@ bool deliver_alarms(psprecomp::AllegrexContext &ctx, std::uint64_t elapsed_us);
 // again while the count only moved on waits nobody made (2026-11-16).
 std::uint64_t vblank_count();
 
+// The virtual clock (microseconds) that alarms and vblanks follow: the audio
+// output schedules guest buffers on it (audio_output_submit/advance).
+std::uint64_t virtual_time_us();
+
+// Keeps the virtual clock from running ahead of real time (the host thread
+// sleeps the difference). Off by default; BBS turns it on.
+void set_real_time_pacing(bool enabled);
+
+class StateIO;
+// Save states: vblank/alarm/sub-interrupt state and the virtual clock (both directions).
+void serialize_interrupt_state(StateIO &io);
+
 } // namespace psphost

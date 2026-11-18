@@ -1,4 +1,5 @@
 #include "ge_display.hpp"
+#include "state_io.hpp"
 
 #include "ge_renderer.hpp"
 #include "ge_gpu_backend.hpp"
@@ -776,6 +777,44 @@ void install_ge_display(psprecomp::Runtime &runtime, GeDisplayOptions options) {
             ge_state.offset_address = ge_state.commands[kGeCommandOffsetAddress] << 8u;
             set_success(ctx);
         });
+}
+
+// Save states (2026-11-18): GE registers/transform, queued display lists, callbacks. The renderer's cached
+// decode state is invalidated on load (revisions bumped).
+void serialize_ge_display_state(StateIO &io) {
+    io.section("ge_display");
+    io(ge_edram_translation);
+    io(ge_callback_table.next_uid);
+    io(ge_callback_table.callbacks);
+    io(ge_state);
+    io(ge_list_table.next_raw_id);
+    io(ge_list_table.queue);
+    std::uint64_t n = ge_list_table.lists.size();
+    io(n);
+    auto record = [&io](GeListRecord &r) {
+        io(r.guest_id); io(r.start_pc); io(r.pc); io(r.stall); io(r.callback_id); io(r.context_address);
+        io(r.stack_address); io(r.stack_capacity); io(r.state); io(r.signal_behavior); io(r.callback_token);
+        io(r.stack); io(r.executed_commands); io(r.has_saved_context); io(r.saved_commands);
+        io(r.saved_transform); io(r.saved_offset_address); io(r.saved_vertex_address); io(r.saved_index_address);
+        io(r.saved_bounding_box_result);
+    };
+    if (io.loading()) {
+        ge_list_table.lists.clear();
+        for (std::uint64_t i = 0; i < n; ++i) {
+            std::uint32_t id{};
+            io(id);
+            record(ge_list_table.lists[id]);
+        }
+        ++ge_draw_state_revision;
+        ++ge_lighting_state_revision;
+        ++ge_camera_state_revision;
+    } else {
+        for (auto &[id, r] : ge_list_table.lists) {
+            std::uint32_t key = id;
+            io(key);
+            record(r);
+        }
+    }
 }
 
 } // namespace psphost

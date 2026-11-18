@@ -40,4 +40,8 @@ void run_guest_calls(psprecomp::AllegrexContext &ctx, const psprecomp::AllegrexC
 // later and cleared the next frame's flip request, so FlipSema was never signalled).
 [[nodiscard]] bool in_guest_calls() noexcept;
 
+class StateIO;
+// Save states: in-flight guest call chains (both directions).
+void serialize_guest_call_state(StateIO &io);
+
 } // namespace psphost

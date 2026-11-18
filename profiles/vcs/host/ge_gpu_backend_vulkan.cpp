@@ -27,7 +27,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstring>
 #include <iostream>
@@ -59,6 +61,9 @@ Dx12FramePresentDecision decide_dx12_frame_present(bool direct_presentation_poss
     Dx12FramePresentDecision decision{};
     decision.present_directly = direct_presentation_possible;
     decision.map_full_frame_readback = !direct_presentation_possible;
+    // [Display] ShowFPS: composite the counter at present time, so it is on every presented frame. 2026-11-18.
+    const VcsConfiguration &config = vcs_configuration();
+    decision.composite_fps = config.initialized && config.display.show_fps;
     return decision;
 }
 constexpr std::uint32_t kSettingsOverlayWidth = 512u;
@@ -66,8 +71,71 @@ constexpr std::uint32_t kSettingsOverlayHeight = 256u;
 constexpr std::uint32_t kFpsOverlayWidth = 192u;
 constexpr std::uint32_t kFpsOverlayHeight = 48u;
 void rasterize_settings_overlay(const HostSettingsView &, std::uint8_t *, std::uint32_t, std::uint32_t) noexcept {}
-void rasterize_fps_overlay(std::uint8_t *, std::uint32_t, std::uint32_t) noexcept {}
-void host_fps_note_presented_frame() noexcept {}
+// FPS counter for the present-time overlay (2026-11-18): presented frames per 0.5 s window, drawn with a tiny
+// 5x7 font into the RGBA overlay image.
+double g_present_fps = 0.0;
+void host_fps_note_presented_frame() noexcept {
+    static std::chrono::steady_clock::time_point start{};
+    static std::uint32_t frames = 0u;
+    const auto now = std::chrono::steady_clock::now();
+    if (start.time_since_epoch().count() == 0) start = now;
+    ++frames;
+    const double seconds = std::chrono::duration<double>(now - start).count();
+    if (seconds >= 0.5) {
+        g_present_fps = static_cast<double>(frames) / seconds;
+        frames = 0u;
+        start = now;
+    }
+}
+const std::uint8_t *fps_glyph(char c) noexcept {
+    static constexpr std::uint8_t digits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E},
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}};
+    static constexpr std::uint8_t f[7] = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10};
+    static constexpr std::uint8_t p[7] = {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10};
+    static constexpr std::uint8_t sg[7] = {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E};
+    static constexpr std::uint8_t dot[7] = {0, 0, 0, 0, 0, 0x0C, 0x0C};
+    static constexpr std::uint8_t dash[7] = {0, 0, 0, 0x1F, 0, 0, 0};
+    if (c >= '0' && c <= '9') return digits[c - '0'];
+    switch (c) {
+    case 'F': return f;
+    case 'P': return p;
+    case 'S': return sg;
+    case '.': return dot;
+    case '-': return dash;
+    default: return nullptr;
+    }
+}
+void rasterize_fps_overlay(std::uint8_t *dst, std::uint32_t width, std::uint32_t height) noexcept {
+    // Translucent dark panel, white glyphs at 4x scale ("FPS 60.0" = 8 cells of 24 px = 192 px).
+    for (std::uint32_t i = 0u; i < width * height; ++i) {
+        dst[i * 4u + 0u] = 0u; dst[i * 4u + 1u] = 0u; dst[i * 4u + 2u] = 0u; dst[i * 4u + 3u] = 110u;
+    }
+    char label[16]{};
+    if (g_present_fps > 0.0)
+        std::snprintf(label, sizeof(label), "FPS %4.1f", std::min(g_present_fps, 99.9));
+    else
+        std::snprintf(label, sizeof(label), "FPS --.-");
+    constexpr std::uint32_t scale = 4u, cell = 6u * scale;
+    const std::uint32_t y0 = (height - 7u * scale) / 2u;
+    for (std::uint32_t ci = 0u; label[ci] != 0 && (ci + 1u) * cell <= width; ++ci) {
+        const std::uint8_t *g = fps_glyph(label[ci]);
+        if (g == nullptr) continue;
+        for (std::uint32_t row = 0u; row < 7u; ++row)
+            for (std::uint32_t col = 0u; col < 5u; ++col) {
+                if (((g[row] >> (4u - col)) & 1u) == 0u) continue;
+                for (std::uint32_t dy = 0u; dy < scale; ++dy)
+                    for (std::uint32_t dx = 0u; dx < scale; ++dx) {
+                        const std::uint32_t x = 2u + ci * cell + col * scale + dx, y = y0 + row * scale + dy;
+                        std::uint8_t *px = dst + (static_cast<std::size_t>(y) * width + x) * 4u;
+                        px[0] = 0xF0u; px[1] = 0xF8u; px[2] = 0xFFu; px[3] = 0xFFu;
+                    }
+            }
+    }
+}
 // LCS's Rendering.TextureLodBias; the PSP's own LOD (bias 0) until vcs grows the setting.
 float rendering_texture_lod_bias() noexcept { return 0.0f; }
 // ---- end of stand-ins
@@ -134,6 +202,8 @@ struct Batch {
     GeGpuHardwareTransform transform{};
     bool framebuffer_feedback{};
     std::uint32_t feedback_address{};
+    std::uint32_t feedback_x{};  // texel (0,0) of the texture inside the target, in PSP pixels
+    std::uint32_t feedback_y{};
 };
 
 struct GpuImage {
@@ -162,6 +232,9 @@ struct Target {
     VkImageLayout depth_layout{VK_IMAGE_LAYOUT_UNDEFINED};
     std::uint64_t last_render_epoch{};
     bool created{};
+    // Guest layout of the buffer, for textures that read part of it (see find_texture_target).
+    std::uint32_t stride{512u};
+    std::uint32_t bytes_per_pixel{4u};
 };
 
 struct Texture {
@@ -628,6 +701,35 @@ Target *find_target(VulkanState &s, std::uint32_t address) {
     address &= 0x001FFFF0u;
     const auto found = s.targets.find(address);
     return found == s.targets.end() ? nullptr : &found->second;
+}
+
+// The render target a texture reads, and where in it (PSP pixels). Every target is drawn on one 480x272 PSP-pixel
+// canvas, so a texture that starts inside a buffer with the buffer's own row length is that rectangle of it. Model
+// from portable-ops-native (portablekit/host/gpu/vulkan_renderer.cpp, find_framebuffer_texture, MIT): an exact
+// start, or a direct-colour unswizzled texture inside a target with the same row length and pixel size. Palette
+// and swizzled textures inside a buffer are left to the decoder (BBS keeps its CLUT4 textures in VRAM right next
+// to its shadow buffer). 2026-11-16.
+struct TextureTarget {
+    Target *target{};
+    std::uint32_t x{};
+    std::uint32_t y{};
+};
+TextureTarget find_texture_target(VulkanState &s, const GeGpuDrawDescriptor &draw) {
+    if (!draw.texture_enabled) return {};
+    const std::uint32_t address = draw.texture_address & 0x001FFFFFu;
+    if (Target *exact = find_target(s, address); exact != nullptr && (address & 0xFu) == 0u) return {exact, 0u, 0u};
+    if (draw.texture_format > 3u || draw.texture_swizzled) return {};
+    const std::uint32_t texel_bytes = draw.texture_format == 3u ? 4u : 2u;
+    for (auto &[base, target] : s.targets) {
+        if (target.bytes_per_pixel != texel_bytes || draw.texture_buffer_width != target.stride) continue;
+        const std::uint64_t bytes = static_cast<std::uint64_t>(target.stride) * kReferenceHeight * texel_bytes;
+        if (address < base || address - base >= bytes || (address - base) % texel_bytes != 0u) continue;
+        const std::uint32_t pixel = (address - base) / texel_bytes;
+        const std::uint32_t x = pixel % target.stride, y = pixel / target.stride;
+        if (x >= kReferenceWidth || y >= kReferenceHeight) continue;
+        return {&target, x, y};
+    }
+    return {};
 }
 
 bool ensure_target(VulkanState &s, std::uint32_t address, std::string &error) {
@@ -2778,15 +2880,16 @@ void ge_gpu_backend_record_draw(const GeGpuDrawDescriptor &draw) noexcept {
         std::string error;
         if (!ensure_target(s, target, error) && !error.empty())
             runtime_log_error("vulkan framebuffer target", error);
-        const std::uint32_t logical_width = target == s.display_framebuffer
-            ? s.display_logical_width
-            : std::max<std::uint32_t>(1u, draw.framebuffer_stride != 0u
-                  ? draw.framebuffer_stride
-                  : static_cast<std::uint32_t>(std::max(1, draw.scissor_x1 + 1)));
-        const std::uint32_t logical_height = target == s.display_framebuffer
-            ? s.display_logical_height
-            : static_cast<std::uint32_t>(std::max(1, draw.scissor_y1 + 1));
+        // Every target is drawn in PSP pixels on the same 480x272 canvas (portable-ops-native's model), so a
+        // texture's rectangle inside a buffer can be found again. Stretching each buffer by its stride made BBS's
+        // 128x128 shadow buffer sample the wrong place and veil the whole picture. 2026-11-16.
+        const std::uint32_t logical_width = target == s.display_framebuffer ? s.display_logical_width : kReferenceWidth;
+        const std::uint32_t logical_height = target == s.display_framebuffer ? s.display_logical_height : kReferenceHeight;
         note_logical_size(s, target, logical_width, logical_height);
+        if (Target *t = find_target(s, target)) {
+            if (draw.framebuffer_stride != 0u) t->stride = draw.framebuffer_stride;
+            t->bytes_per_pixel = draw.framebuffer_format == 3u ? 4u : 2u;
+        }
         s.last_registered_framebuffer_target = target;
     }
 }
@@ -2810,11 +2913,14 @@ bool ge_gpu_backend_texture_needed(const GeGpuDrawDescriptor &draw) noexcept {
     std::lock_guard<std::recursive_mutex> guard(s.mutex);
     if (!s.enabled || !draw.texture_enabled || draw.texture_format > 10u ||
         draw.texture_width == 0u || draw.texture_height == 0u) return false;
-    if (find_target(s, draw.texture_address) != nullptr) {
+    if (find_texture_target(s, draw).target != nullptr) {
         ++s.report.texture_cache_hits;
         return false;
     }
     ++s.report.texture_decode_requests;
+    // PSPRECOMP_GE_NO_TEXTURE_CACHE=1: decode every texture on every draw (diagnosis: stale cache vs. other).
+    static const bool no_texture_cache = std::getenv("PSPRECOMP_GE_NO_TEXTURE_CACHE") != nullptr;
+    if (no_texture_cache) return true;
     const auto found = s.textures.find(texture_key(draw));
     if (found == s.textures.end()) return true;
     found->second.signature_epoch = s.frame_epoch;
@@ -2842,7 +2948,7 @@ bool ge_gpu_backend_texture_signature_needed(const GeGpuDrawDescriptor &draw) no
     std::lock_guard<std::recursive_mutex> guard(s.mutex);
     if (!s.enabled || !draw.texture_enabled || draw.texture_width == 0u || draw.texture_height == 0u)
         return false;
-    if (find_target(s, draw.texture_address) != nullptr) return false;
+    if (find_texture_target(s, draw).target != nullptr) return false;
     const auto found = s.textures.find(texture_key(draw));
     return found == s.textures.end() || found->second.signature_epoch != s.frame_epoch;
 }
@@ -2850,7 +2956,7 @@ bool ge_gpu_backend_texture_signature_needed(const GeGpuDrawDescriptor &draw) no
 bool ge_gpu_backend_is_framebuffer_feedback_texture(const GeGpuDrawDescriptor &draw) noexcept {
     VulkanState &s = state();
     std::lock_guard<std::recursive_mutex> guard(s.mutex);
-    return s.enabled && draw.texture_enabled && find_target(s, draw.texture_address) != nullptr;
+    return s.enabled && draw.texture_enabled && find_texture_target(s, draw).target != nullptr;
 }
 
 GeGpuWidescreenHud ge_gpu_backend_widescreen_hud(const GeGpuDrawDescriptor &draw) noexcept {
@@ -2880,7 +2986,7 @@ bool ge_gpu_backend_texture_available(const GeGpuDrawDescriptor &draw) noexcept 
     VulkanState &s = state();
     std::lock_guard<std::recursive_mutex> guard(s.mutex);
     if (!s.enabled || !draw.texture_enabled) return false;
-    if (find_target(s, draw.texture_address) != nullptr) return true;
+    if (find_texture_target(s, draw).target != nullptr) return true;
     const auto found = s.textures.find(texture_key(draw));
     if (found == s.textures.end() || found->second.gpu.image == VK_NULL_HANDLE) return false;
     found->second.last_used_epoch = s.frame_epoch;
@@ -2940,12 +3046,19 @@ void ge_gpu_backend_accumulate_color_triangles(const GeGpuDrawDescriptor &draw,
         return;
     }
     const bool sampled = draw.texture_enabled && ge_gpu_backend_texture_available(draw);
+    // Sampling a render target: the game's texture covers only texture_width x texture_height of the target's
+    // logical size (often a 512 stride), so scale the 0..1 UVs to that part (BBS's 128x128 shadow buffer).
+    const TextureTarget feedback = find_texture_target(s, draw);
     const std::uint32_t first = static_cast<std::uint32_t>(s.vertices.size());
     for (const GeGpuVertex &source : triangle_vertices) {
         UploadVertex vertex = make_upload_vertex(source);
         if (sampled && draw.texture_width != 0u && draw.texture_height != 0u) {
             vertex.u /= static_cast<float>(draw.texture_width);
             vertex.v /= static_cast<float>(draw.texture_height);
+            if (feedback.target != nullptr) {  // the texture's rectangle of the 480x272 canvas
+                vertex.u = (static_cast<float>(feedback.x) + vertex.u * draw.texture_width) / kReferenceWidth;
+                vertex.v = (static_cast<float>(feedback.y) + vertex.v * draw.texture_height) / kReferenceHeight;
+            }
         }
         s.vertices.push_back(vertex);
     }
@@ -2953,8 +3066,16 @@ void ge_gpu_backend_accumulate_color_triangles(const GeGpuDrawDescriptor &draw,
     batch.draw = draw;
     batch.first_vertex = first;
     batch.vertex_count = static_cast<std::uint32_t>(triangle_vertices.size());
-    batch.feedback_address = draw.texture_address & 0x001FFFF0u;
-    batch.framebuffer_feedback = draw.texture_enabled && find_target(s, batch.feedback_address) != nullptr;
+    if (const TextureTarget hit = find_texture_target(s, draw); hit.target != nullptr) {
+        batch.framebuffer_feedback = true;
+        batch.feedback_address = hit.target->address;
+        batch.feedback_x = hit.x;
+        batch.feedback_y = hit.y;
+    }
+    // PSPRECOMP_GE_SKIP_FEEDBACK_DRAWS=1: drop draws that texture from a render target (BBS's shadow apply pass:
+    // 128x128 buffer at 0x04154000, blend FIX / 1-SRC). Diagnosis only. 2026-11-16.
+    static const bool skip_feedback = std::getenv("PSPRECOMP_GE_SKIP_FEEDBACK_DRAWS") != nullptr;
+    if (skip_feedback && batch.framebuffer_feedback) return;
     s.batches.push_back(batch);
     ++s.report.game_draw_calls;
     s.report.game_triangles += triangle_vertices.size() / 3u;
@@ -3005,8 +3126,16 @@ void ge_gpu_backend_accumulate_hardware_triangles(
     batch.logical_draw_count = logical;
     batch.hardware_transform = true;
     batch.transform = transform;
-    batch.feedback_address = draw.texture_address & 0x001FFFF0u;
-    batch.framebuffer_feedback = draw.texture_enabled && find_target(s, batch.feedback_address) != nullptr;
+    if (const TextureTarget hit = find_texture_target(s, draw); hit.target != nullptr) {
+        batch.framebuffer_feedback = true;
+        batch.feedback_address = hit.target->address;
+        batch.feedback_x = hit.x;
+        batch.feedback_y = hit.y;
+    }
+    // PSPRECOMP_GE_SKIP_FEEDBACK_DRAWS=1: drop draws that texture from a render target (BBS's shadow apply pass:
+    // 128x128 buffer at 0x04154000, blend FIX / 1-SRC). Diagnosis only. 2026-11-16.
+    static const bool skip_feedback = std::getenv("PSPRECOMP_GE_SKIP_FEEDBACK_DRAWS") != nullptr;
+    if (skip_feedback && batch.framebuffer_feedback) return;
     s.batches.push_back(batch);
     s.report.game_draw_calls += logical;
     s.report.game_triangles += transform.primitive == 4u
@@ -3264,6 +3393,15 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             }
         }
         DrawUniforms uniforms = make_uniforms(batch, target->logical_width, target->logical_height, textured);
+        if (textured && batch.framebuffer_feedback && batch.hardware_transform) {
+            // The texture's rectangle of the 480x272 canvas (as the CPU path does per vertex).
+            const float fu = static_cast<float>(batch.draw.texture_width) / kReferenceWidth;
+            const float fv = static_cast<float>(batch.draw.texture_height) / kReferenceHeight;
+            uniforms.uv[0] *= fu;
+            uniforms.uv[1] *= fv;
+            uniforms.uv[2] = uniforms.uv[2] * fu + static_cast<float>(batch.feedback_x) / kReferenceWidth;
+            uniforms.uv[3] = uniforms.uv[3] * fv + static_cast<float>(batch.feedback_y) / kReferenceHeight;
+        }
         std::memcpy(static_cast<std::byte *>(s.uniform_mapped) +
                         static_cast<std::size_t>(uniform_slot) * s.uniform_align,
                     &uniforms, sizeof(uniforms));

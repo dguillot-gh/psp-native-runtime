@@ -49,4 +49,8 @@ struct GeDisplayStats {
 void ge_display_present_gpu_frame(psprecomp::Runtime &runtime, std::uint32_t frame_buffer,
                                   std::uint32_t stride, std::uint32_t pixel_format, std::uint64_t vblank);
 
+class StateIO;
+// Save states: GE state, display lists, callbacks (both directions).
+void serialize_ge_display_state(StateIO &io);
+
 } // namespace psphost

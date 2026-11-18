@@ -15,6 +15,12 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -2019,6 +2025,33 @@ struct TextureSetup {
     bool linear{};
     std::uint32_t selected_level{};
 };
+
+
+namespace {
+// Capture trigger: on Android the debug.bbs.capture system property ("1" start, "0" stop; adb shell setprop), because
+// adb and the app cannot read each other's files there; elsewhere the files <dir>/capture and <dir>/stop.
+[[maybe_unused]] int capture_trigger_state(const char *dir, bool want_stop) {
+#if defined(__ANDROID__)
+    (void)dir;
+    char value[PROP_VALUE_MAX]{};
+    __system_property_get("debug.bbs.capture", value);
+    if (want_stop) return value[0] == '0' ? 1 : 0;
+    static char last = '0';  // start only on a change to "1", not again while it stays "1"
+    const char now = value[0] == '1' ? '1' : '0';
+    const bool start = now == '1' && last != '1';
+    last = now;
+    return start ? 1 : 0;
+#else
+    const std::string path = std::string(dir) + (want_stop ? "/stop" : "/capture");
+    if (std::FILE *t = std::fopen(path.c_str(), "rb")) {
+        std::fclose(t);
+        std::remove(path.c_str());
+        return 1;
+    }
+    return 0;
+#endif
+}
+} // namespace
 
 TextureSetup make_texture_setup_for_level(const psprecomp::GuestMemory &memory, const std::array<std::uint32_t, 256> &commands, std::uint32_t requested_level) noexcept {
     TextureSetup setup{}; setup.selected_level=std::min<std::uint32_t>(requested_level,7u);
@@ -4113,7 +4146,9 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             gpu_draw.depth_test_enabled = (data24(commands[0x23u]) & 1u) != 0u;
             gpu_draw.depth_write_enabled = (data24(commands[0xE7u]) & 1u) == 0u;
             gpu_draw.depth_function = data24(commands[0xDEu]) & 7u;
-            gpu_draw.fog_enabled = (data24(commands[0x1Fu]) & 1u) != 0u;
+            // PSPRECOMP_GE_NO_FOG=1: draw without fog (diagnosis). 2026-11-16.
+            static const bool no_fog = std::getenv("PSPRECOMP_GE_NO_FOG") != nullptr;
+            gpu_draw.fog_enabled = !no_fog && (data24(commands[0x1Fu]) & 1u) != 0u;
             gpu_draw.fog_color = data24(commands[0xCFu]) & 0x00FFFFFFu;
             gpu_draw.fog_end = decode_float24(data24(commands[0xCDu]));
             gpu_draw.fog_slope = decode_float24(data24(commands[0xCEu]));
@@ -4188,6 +4223,102 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 signature ^= part + 0x9E3779B97F4A7C15ull + (signature << 6u) + (signature >> 2u);
             }
             gpu_draw.texture_content_signature = any_signature ? signature : 0u;
+        }
+        // PSPRECOMP_GE_DRAW_LOG=1: every 10 s, log each draw for 50 ms (about one or two frames).
+        // PSPRECOMP_GE_CAPTURE=<dir>: when the file <dir>/capture appears, record draws until <dir>/stop appears (at most 1,000,000): their state
+        // in <dir>/draws.txt and each distinct texture as the CPU decoder produces it (<dir>/tex_*.ppm), then
+        // delete the trigger. To find where in the pipeline a texture goes wrong. 2026-11-16.
+        {
+            static const bool draw_log = std::getenv("PSPRECOMP_GE_DRAW_LOG") != nullptr;
+            static const char *capture_dir = std::getenv("PSPRECOMP_GE_CAPTURE");
+            static std::uint32_t capture_left = 0u;
+            static std::FILE *capture_file = nullptr;
+            static std::vector<std::uint64_t> captured_textures;
+            using clock = std::chrono::steady_clock;
+            // <dir>/stop ends a capture early (the user says when the scene is over).
+            if (capture_dir != nullptr && capture_left != 0u) {
+                static clock::time_point next_stop_check{};
+                const auto now = clock::now();
+                if (now >= next_stop_check) {
+                    next_stop_check = now + std::chrono::milliseconds(500);
+                    if (capture_trigger_state(capture_dir, true) != 0) capture_left = 1u;  // the draw below closes the file
+                }
+            }
+            if (capture_dir != nullptr && capture_left == 0u) {
+                static clock::time_point next_check{};
+                const auto now = clock::now();
+                if (now >= next_check) {
+                    next_check = now + std::chrono::milliseconds(500);
+                    if (capture_trigger_state(capture_dir, false) != 0) {
+                        std::error_code mkdir_error;
+                        std::filesystem::create_directories(capture_dir, mkdir_error);
+                        capture_file = std::fopen((std::string(capture_dir) + "/draws.txt").c_str(), "w");
+                        captured_textures.clear();
+                        capture_left = 1500000u;
+                        std::fprintf(stderr, "[capture] started\n");
+                    }
+                }
+            }
+            bool log_this = false;
+            if (draw_log) {
+                static clock::time_point window_end{};
+                static clock::time_point next_window = clock::now() + std::chrono::seconds(10);
+                const auto now = clock::now();
+                if (now >= next_window) {
+                    window_end = now + std::chrono::milliseconds(50);
+                    next_window = now + std::chrono::seconds(10);
+                    std::fprintf(stderr, "[draw-log] window start\n");
+                }
+                log_this = now < window_end;
+            }
+            if (log_this || capture_left != 0u) {
+                char line[512];
+                std::snprintf(line, sizeof line,
+                    "[draw] prim=%u n=%u thr=%d tex=%d fmt=%u %ux%u addr=%08X sw=%d tfunc=%u alpha=%d sig=%016llX "
+                    "clut=%08X cfmt=%u cshift=%u cmask=%u cstart=%u "
+                    "blend=%d eq=%u src=%u dst=%u fog=%d atest=%d ztest=%d zwrite=%d clear=%d fb=%08X\n",
+                    gpu_draw.primitive, gpu_draw.vertex_count, gpu_draw.through ? 1 : 0,
+                    gpu_draw.texture_enabled ? 1 : 0, gpu_draw.texture_format, gpu_draw.texture_width,
+                    gpu_draw.texture_height, gpu_draw.texture_address, gpu_draw.texture_swizzled ? 1 : 0,
+                    gpu_draw.texture_function, gpu_draw.texture_use_alpha ? 1 : 0,
+                    static_cast<unsigned long long>(gpu_draw.texture_content_signature),
+                    gpu_draw.clut_address, gpu_draw.clut_format, gpu_draw.clut_shift, gpu_draw.clut_mask,
+                    gpu_draw.clut_start,
+                    gpu_draw.blend_enabled ? 1 : 0, gpu_draw.blend_equation, gpu_draw.blend_source_factor,
+                    gpu_draw.blend_dest_factor, gpu_draw.fog_enabled ? 1 : 0, gpu_draw.alpha_test_enabled ? 1 : 0,
+                    gpu_draw.depth_test_enabled ? 1 : 0, gpu_draw.depth_write_enabled ? 1 : 0,
+                    gpu_draw.clear_mode ? 1 : 0, gpu_draw.framebuffer_address);
+                if (log_this) std::fputs(line, stderr);
+                if (capture_left != 0u && capture_file != nullptr) {
+                    std::fputs(line, capture_file);
+                    const std::uint64_t id = (static_cast<std::uint64_t>(gpu_draw.texture_address) << 32u) ^
+                        gpu_draw.clut_address ^ (static_cast<std::uint64_t>(gpu_draw.texture_format) << 60u);
+                    if (gpu_draw.texture_enabled && captured_textures.size() < 1500u &&
+                        std::find(captured_textures.begin(), captured_textures.end(), id) == captured_textures.end()) {
+                        captured_textures.push_back(id);
+                        const TextureSetup setup = make_texture_setup_for_level(memory, commands, 0u);
+                        if (setup.width != 0u && setup.height != 0u && setup.width <= 1024u && setup.height <= 1024u) {
+                            std::vector<std::byte> rgba(static_cast<std::size_t>(setup.width) * setup.height * 4u);
+                            if (decode_texture_rgba_into(memory, setup, std::span<std::byte>(rgba))) {
+                                char name[160];
+                                std::snprintf(name, sizeof name, "%s/tex_%08X_c%08X_f%u.ppm", capture_dir,
+                                              gpu_draw.texture_address, gpu_draw.clut_address, gpu_draw.texture_format);
+                                if (std::FILE *f = std::fopen(name, "wb")) {
+                                    std::fprintf(f, "P6\n%u %u\n255\n", setup.width, setup.height);
+                                    for (std::size_t i = 0; i < rgba.size(); i += 4u)
+                                        std::fwrite(&rgba[i], 1, 3, f);
+                                    std::fclose(f);
+                                }
+                            }
+                        }
+                    }
+                    if (--capture_left == 0u) {
+                        std::fclose(capture_file);
+                        capture_file = nullptr;
+                        std::fprintf(stderr, "[capture] done, %zu textures\n", captured_textures.size());
+                    }
+                }
+            }
         }
         ge_gpu_backend_record_draw(gpu_draw);
         if (!gpu_draw.through && !gpu_draw.clear_mode &&

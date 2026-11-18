@@ -1,13 +1,16 @@
 #include "interrupts.hpp"
+#include "state_io.hpp"
 
 #include "guest_calls.hpp"
 
 #include "psprecomp/common.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <map>
 #include <unordered_set>
+#include <thread>
 #include <vector>
 
 namespace psphost {
@@ -60,10 +63,33 @@ bool diag_enabled() {
     return enabled;
 }
 
+// Real-time pacing (opt-in, set_real_time_pacing): every guest thread's wait
+// moves the one virtual clock on, so with several threads waiting it ran ~1.4x
+// real time on BBS -- audio scheduled on it piled up ahead of the speaker
+// (370 ms latency, overrun drops). When the clock gets ahead of the wall clock,
+// the host thread sleeps the difference; when emulation falls behind, the lag
+// beyond kMaxLagUs is forgiven so it never races to catch up. 2026-11-17.
+bool real_time_pacing = false;
+constexpr std::int64_t kMaxLagUs = 100'000;
+// Pacer origin (namespace scope so a save-state load can re-anchor it).
+std::chrono::steady_clock::time_point pace_origin = std::chrono::steady_clock::now();
+std::int64_t pace_forgiven_us = 0;
+void pace_to_real_time() {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point &origin = pace_origin;
+    std::int64_t &forgiven_us = pace_forgiven_us;
+    const std::int64_t real_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin).count() - forgiven_us;
+    const std::int64_t ahead = static_cast<std::int64_t>(virtual_us) - real_us;
+    if (ahead > 2'000) std::this_thread::sleep_for(std::chrono::microseconds(ahead));
+    else if (ahead < -kMaxLagUs) forgiven_us += -ahead - kMaxLagUs;
+}
+
 // Moves virtual time on and appends the handlers of the alarms now due,
 // re-arming each for its next period.
 void collect_due_alarms(std::uint64_t elapsed_us, std::vector<GuestCall> &calls) {
     virtual_us += elapsed_us;
+    if (real_time_pacing) pace_to_real_time();
     for (auto &[uid, alarm] : alarms) {
         if (alarm.due_us > virtual_us) continue;
         // An alarm handler is called as handler(common).
@@ -183,6 +209,8 @@ void install_interrupts(psprecomp::Runtime &runtime) {
 }
 
 std::uint64_t vblank_count() { return vblank_counter; }
+std::uint64_t virtual_time_us() { return virtual_us; }
+void set_real_time_pacing(bool enabled) { real_time_pacing = enabled; }
 
 bool deliver_vblank_interrupt(psprecomp::AllegrexContext &ctx) {
     const std::int32_t uid = psprecomp::runtime_thread_uid();
@@ -210,6 +238,23 @@ bool deliver_alarms(psprecomp::AllegrexContext &ctx, std::uint64_t elapsed_us) {
     const psprecomp::AllegrexContext resume = ctx;           // re-enter the same import
     run_guest_calls(ctx, resume, std::move(calls));
     return true;
+}
+
+// Save states (2026-11-18). On load the pacer is re-anchored so real time lines up with the restored clock.
+void serialize_interrupt_state(StateIO &io) {
+    io.section("interrupts");
+    io(sub_interrupts);
+    io(vblank_delivered);
+    io(alarm_delivered);
+    io(virtual_us);
+    io(next_vblank_us);
+    io(vblank_counter);
+    io(alarms);
+    io(next_alarm_uid);
+    if (io.loading()) {
+        pace_origin = std::chrono::steady_clock::now() - std::chrono::microseconds(virtual_us);
+        pace_forgiven_us = 0;
+    }
 }
 
 } // namespace psphost

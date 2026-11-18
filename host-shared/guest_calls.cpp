@@ -1,4 +1,5 @@
 #include "guest_calls.hpp"
+#include "state_io.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -82,5 +83,35 @@ void run_guest_calls(psprecomp::AllegrexContext &ctx, const psprecomp::AllegrexC
 std::uint64_t guest_calls_run() noexcept { return calls_run; }
 
 bool in_guest_calls() noexcept { return chains.contains(psprecomp::runtime_thread_uid()); }
+
+// Save states (2026-11-18): in-flight interrupt/alarm/GE callback chains, per thread.
+void serialize_guest_call_state(StateIO &io) {
+    io.section("guest_calls");
+    std::uint64_t n = chains.size();
+    io(n);
+    if (io.loading()) chains.clear();
+    auto one = [&io](std::int32_t uid, Chain &c) {
+        io(uid);
+        io(c.resume);
+        io(c.calls);
+        std::uint64_t next = c.next;
+        io(next);
+        c.next = static_cast<std::size_t>(next);
+    };
+    if (io.loading()) {
+        for (std::uint64_t i = 0; i < n; ++i) {
+            std::int32_t uid{};
+            io(uid);
+            Chain &c = chains[uid];
+            io(c.resume);
+            io(c.calls);
+            std::uint64_t next{};
+            io(next);
+            c.next = static_cast<std::size_t>(next);
+        }
+    } else {
+        for (auto &[uid, c] : chains) one(uid, c);
+    }
+}
 
 } // namespace psphost
