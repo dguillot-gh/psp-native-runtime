@@ -248,6 +248,24 @@ void install_interrupts(psprecomp::Runtime &runtime) {
 }
 
 std::uint64_t vblank_count() { return vblank_counter; }
+std::uint64_t next_vblank_time() { return next_vblank_us; }
+
+void advance_clock_to(std::uint64_t us) {
+    if (us <= virtual_us) return;
+    note_clock_advance(us - virtual_us);
+    virtual_us = us;
+    if (real_time_pacing) pace_to_real_time();
+}
+
+bool deliver_vblank_now(psprecomp::AllegrexContext &ctx) {
+    std::vector<GuestCall> calls;
+    collect_due_alarms(0u, calls);
+    collect_vblank_handlers(calls);
+    if (calls.empty()) return false;
+    const psprecomp::AllegrexContext resume = ctx;
+    run_guest_calls(ctx, resume, std::move(calls));
+    return true;
+}
 std::uint64_t virtual_time_us() { return virtual_us; }
 void set_real_time_pacing(bool enabled) { real_time_pacing = enabled; }
 

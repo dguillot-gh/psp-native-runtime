@@ -728,6 +728,10 @@ struct TextureTarget {
 };
 TextureTarget find_texture_target(VulkanState &s, const GeGpuDrawDescriptor &draw) {
     if (!draw.texture_enabled) return {};
+    // Render targets are always in VRAM (0x04xxxxxx and its mirrors). A texture in main RAM never is one, even when
+    // its low 21 bits land inside a target (BBS movies 2026-11-18: the frame at 0x09856DC0 aliased the display buffer
+    // at VRAM 0x056DC0, so every third movie frame sampled that stale target and showed black).
+    if ((draw.texture_address & 0x0F000000u) != 0x04000000u) return {};
     const std::uint32_t address = draw.texture_address & 0x001FFFFFu;
     if (Target *exact = find_target(s, address); exact != nullptr && (address & 0xFu) == 0u) return {exact, 0u, 0u};
     if (draw.texture_format > 3u || draw.texture_swizzled) return {};

@@ -42,6 +42,17 @@ std::uint64_t virtual_time_us();
 // sleeps the difference). Off by default; BBS turns it on.
 void set_real_time_pacing(bool enabled);
 
+// Timed waits (2026-11-18, BBS movies). A waiting thread no longer pushes the clock forward by its whole wait the
+// moment it starts waiting (that summed every thread's waits: four movie threads ran at a quarter speed). Instead
+// the scheduler parks it until a wake time and, when no thread can run, moves the clock to the earliest wake.
+// advance_clock_to moves the clock (paced to real time); due alarms and vblanks then go out on the next wait.
+void advance_clock_to(std::uint64_t us);
+// When the next vblank is due on the virtual clock.
+std::uint64_t next_vblank_time();
+// Starts a vblank now (count, handlers) plus any due alarms, on the current thread, resuming at ctx afterwards.
+// Returns false when there was nothing to run.
+bool deliver_vblank_now(psprecomp::AllegrexContext &ctx);
+
 class StateIO;
 // Save states: vblank/alarm/sub-interrupt state and the virtual clock (both directions).
 void serialize_interrupt_state(StateIO &io);
