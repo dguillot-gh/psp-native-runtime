@@ -80,6 +80,9 @@ struct AudioState {
     std::uint64_t output_frame{};   // first mix-ring frame not yet sealed into the FIFO
     std::uint64_t clock_frame{};    // the guest clock at the last vblank, in mix frames
     std::uint64_t guest_anchor_us{};
+    // Added to every guest frame: audio_output_rebase sets it so a guest clock that jumped (save-state load)
+    // lines up with the device again instead of landing far ahead (overrun) or behind. 2026-11-18.
+    std::int64_t frame_offset{};
     bool timeline_anchored{};
     std::array<ChannelStream, kGuestChannels> channels{};
     bool opened{};
@@ -254,9 +257,12 @@ bool ensure_device(AudioState &state) {
 }
 
 std::uint64_t guest_frame_for(const AudioState &state, std::uint64_t guest_time_us) {
-    if (!state.timeline_anchored || guest_time_us <= state.guest_anchor_us) return 0u;
-    const std::uint64_t delta = guest_time_us - state.guest_anchor_us;
-    return (delta * kSampleRate + 500000u) / 1000000u;
+    if (!state.timeline_anchored) return 0u;
+    const std::int64_t delta = static_cast<std::int64_t>(guest_time_us) - static_cast<std::int64_t>(state.guest_anchor_us);
+    const std::int64_t raw = delta >= 0 ? (delta * static_cast<std::int64_t>(kSampleRate) + 500000) / 1000000
+                                        : -((-delta * static_cast<std::int64_t>(kSampleRate) + 500000) / 1000000);
+    const std::int64_t frame = raw + state.frame_offset;
+    return frame > 0 ? static_cast<std::uint64_t>(frame) : 0u;
 }
 
 // Move one chunk of finished mix from the ring into the FIFO. Returns false
@@ -425,6 +431,23 @@ void audio_output_advance(std::uint64_t guest_time_us) {
     state.last_diagnostic_underruns = underruns;
 }
 
+void audio_output_rebase(std::uint64_t guest_time_us) {
+    AudioState &state = audio_state();
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (!state.timeline_anchored) return;
+    // Make guest_time_us map to the frame the device timeline is at now.
+    state.frame_offset = 0;
+    const std::int64_t raw = static_cast<std::int64_t>(guest_frame_for(state, guest_time_us));
+    const std::uint64_t now_frame = std::max(state.clock_frame, state.output_frame);
+    state.frame_offset = static_cast<std::int64_t>(now_frame) - raw;
+    // guest_frame_for clamps at 0; recompute exactly when the restored clock is before the anchor.
+    if (guest_time_us < state.guest_anchor_us) {
+        state.guest_anchor_us = guest_time_us;
+        state.frame_offset = static_cast<std::int64_t>(now_frame);
+    }
+    for (auto &channel : state.channels) channel = ChannelStream{};
+}
+
 void audio_output_reset_channel(std::uint32_t channel) {
     AudioState &state = audio_state();
     std::lock_guard<std::mutex> guard(state.mutex);
@@ -447,6 +470,7 @@ void audio_output_shutdown() {
     state.fifo_write.store(0u);
     state.fifo_read.store(0u);
     state.timeline_anchored = false;
+    state.frame_offset = 0;
     state.output_frame = 0u;
     state.clock_frame = 0u;
     state.failed = false;

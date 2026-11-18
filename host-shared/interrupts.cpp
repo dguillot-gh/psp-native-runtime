@@ -1,11 +1,13 @@
 #include "interrupts.hpp"
 #include "state_io.hpp"
+#include "perf_stats.hpp"
 
 #include "guest_calls.hpp"
 
 #include "psprecomp/common.hpp"
 
 #include <chrono>
+#include <string>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -81,13 +83,45 @@ void pace_to_real_time() {
     const std::int64_t real_us =
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin).count() - forgiven_us;
     const std::int64_t ahead = static_cast<std::int64_t>(virtual_us) - real_us;
-    if (ahead > 2'000) std::this_thread::sleep_for(std::chrono::microseconds(ahead));
+    if (ahead > 2'000) {
+        perf::Scope perf_scope(perf::PaceSleep);
+        std::this_thread::sleep_for(std::chrono::microseconds(ahead));
+    }
     else if (ahead < -kMaxLagUs) forgiven_us += -ahead - kMaxLagUs;
 }
 
 // Moves virtual time on and appends the handlers of the alarms now due,
 // re-arming each for its next period.
+// Clock diagnosis (2026-11-18, PSPRECOMP_PERF): which thread moves the virtual clock, how far and how often.
+// One "[clock]" line every 2 real seconds: virtual vs real time, then per thread "name:calls x avg_us".
+void note_clock_advance(std::uint64_t elapsed_us) {
+    if (!perf::enabled()) return;
+    struct Entry { std::string name; std::uint64_t total_us{}; std::uint32_t calls{}; };
+    static std::map<std::int32_t, Entry> entries;
+    static auto window = std::chrono::steady_clock::now();
+    static std::uint64_t window_virtual = virtual_us;
+    Entry &e = entries[psprecomp::runtime_thread_uid()];
+    if (e.name.empty()) e.name = psprecomp::runtime_thread_name();
+    e.total_us += elapsed_us;
+    ++e.calls;
+    const auto now = std::chrono::steady_clock::now();
+    const double real_ms = std::chrono::duration<double, std::milli>(now - window).count();
+    if (real_ms < 2000.0) return;
+    std::cerr << "[clock] virtual=" << (virtual_us + elapsed_us - window_virtual) / 1000u << "ms real="
+              << static_cast<std::uint64_t>(real_ms) << "ms |";
+    for (auto &[uid, entry] : entries) {
+        if (entry.calls == 0u) continue;
+        std::cerr << ' ' << entry.name << ':' << entry.calls << "x" << entry.total_us / entry.calls << "us";
+        entry.total_us = 0u;
+        entry.calls = 0u;
+    }
+    std::cerr << '\n';
+    window = now;
+    window_virtual = virtual_us + elapsed_us;
+}
+
 void collect_due_alarms(std::uint64_t elapsed_us, std::vector<GuestCall> &calls) {
+    note_clock_advance(elapsed_us);
     virtual_us += elapsed_us;
     if (real_time_pacing) pace_to_real_time();
     for (auto &[uid, alarm] : alarms) {
@@ -108,7 +142,12 @@ void collect_vblank_handlers(std::vector<GuestCall> &calls) {
         // A sub-interrupt handler is called as handler(sub_number, argument).
         calls.push_back(GuestCall{record.handler, static_cast<std::uint32_t>(k & 0xFFFFFFFFu), record.argument, 0u});
     }
-    next_vblank_us = virtual_us + kVblankUs;
+    // Fixed 60 Hz grid (2026-11-18). The clock only moves in the steps the guest waits in. On BBS that is the
+    // audio mixer's 11.6 ms buffers, and scheduling the next vblank 16.7 ms after *now* gave one vblank every two
+    // steps (23.2 ms, so the game ran at 43 FPS). Keep the next one on the grid, so a late vblank does not push the
+    // rest back. Resync only when more than 4 frames behind (e.g. after a long stall).
+    next_vblank_us += kVblankUs;
+    if (next_vblank_us + 4u * kVblankUs < virtual_us) next_vblank_us = virtual_us + kVblankUs;
 }
 
 } // namespace

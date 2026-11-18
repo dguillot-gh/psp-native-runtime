@@ -27,6 +27,10 @@ void audio_output_advance(std::uint64_t guest_time_us);
 // Forget stream/resampler continuity for one PSP channel (release/re-reserve).
 void audio_output_reset_channel(std::uint32_t channel);
 
+// The guest clock jumped (save-state load): line the given guest time up with the device's current position
+// and forget every channel's stream. No-op where not implemented.
+void audio_output_rebase(std::uint64_t guest_time_us);
+
 // Releases the device. Safe to call when nothing was ever opened.
 void audio_output_shutdown();
 

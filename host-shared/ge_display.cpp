@@ -1,5 +1,6 @@
 #include "ge_display.hpp"
 #include "state_io.hpp"
+#include "perf_stats.hpp"
 
 #include "ge_renderer.hpp"
 #include "ge_gpu_backend.hpp"
@@ -306,6 +307,7 @@ void dump_ge_target(psprecomp::Runtime &runtime) {
 // --- Display-list execution (4246-4690, synchronous) ------------------------
 bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
                      std::vector<GuestCallbackInvocation> &callbacks) {
+    perf::Scope perf_scope(perf::Ge);
     constexpr std::uint64_t kMaximumCommandsPerRun = 4'000'000u;
     list.state = GeListState::Running;
     std::uint64_t commands_this_run = 0u;
@@ -613,6 +615,7 @@ const GeDisplayStats &ge_display_stats() noexcept { return g_stats; }
 
 void ge_display_present_gpu_frame(psprecomp::Runtime &runtime, std::uint32_t frame_buffer,
                                   std::uint32_t stride, std::uint32_t pixel_format, std::uint64_t vblank) {
+    perf::Scope perf_scope(perf::Present);
     if (!vcs::ge_gpu_backend_active()) return;
     vcs::ge_gpu_backend_set_display_framebuffer(frame_buffer);
     if (!vcs::ge_gpu_backend_finish_color_frame(vblank)) return;

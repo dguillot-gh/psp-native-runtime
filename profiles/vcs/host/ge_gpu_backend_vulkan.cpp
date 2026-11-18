@@ -1,4 +1,5 @@
 #include "ge_gpu_backend.hpp"
+#include "perf_stats.hpp"
 
 // Ported from references/lcs-recomp/lcs/host/ge_gpu_backend_vulkan.cpp (MIT, PSPRecomp contributors) on
 // 2026-11-16. Changes: vcs config/log names, no SDL (the surface is made from the native window the host
@@ -2075,6 +2076,7 @@ void cmd_present_pass(VulkanState &s, std::uint32_t image_index, VkDescriptorSet
 }
 
 bool acquire_swap_image(VulkanState &s, std::uint32_t &index, std::string &error) {
+    psphost::perf::Scope perf_scope(psphost::perf::Acquire);
     VkResult result = vkAcquireNextImageKHR(s.device, s.swapchain, 1000000000ull, s.acquire_semaphore,
                                             VK_NULL_HANDLE, &index);
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -2160,6 +2162,7 @@ bool record_swapchain_present(VulkanState &s, VkImageView source, std::uint32_t 
 }
 
 VkResult queue_present(VulkanState &s) {
+    psphost::perf::Scope perf_scope(psphost::perf::QueuePresent);
     if (s.present_image_index >= s.present_semaphores.size()) return VK_ERROR_OUT_OF_DATE_KHR;
     VkSemaphore wait = s.present_semaphores[s.present_image_index];
     VkPresentInfoKHR info{};
@@ -2197,7 +2200,11 @@ void release_staging(VulkanState &s) noexcept {
 bool complete_pending_submit(VulkanState &s, bool &copied) noexcept {
     copied = false;
     if (!s.submit_pending) return true;
-    const VkResult waited = vkQueueWaitIdle(s.queue);
+    VkResult waited;
+    {
+        psphost::perf::Scope perf_scope(psphost::perf::GpuWait);
+        waited = vkQueueWaitIdle(s.queue);
+    }
     if (waited != VK_SUCCESS) {
         log_frame_failure(s, "vkQueueWaitIdle", waited);
         return false;
@@ -3207,6 +3214,10 @@ void ge_gpu_backend_set_native_window(void *native) noexcept {
     VulkanState &s = state();
     std::lock_guard<std::recursive_mutex> guard(s.mutex);
     void *window = native;
+    // Resume diagnosis (2026-11-18): every window hand-over, with the state it finds.
+    std::cerr << "[vulkan] set_native_window " << window << " (was " << s.window << ") device="
+              << (s.device != VK_NULL_HANDLE) << " swapchain=" << (s.swapchain != VK_NULL_HANDLE)
+              << " surface=" << (s.surface != VK_NULL_HANDLE) << " present_lost=" << s.present_lost << '\n';
     if (window == s.window && s.swapchain != VK_NULL_HANDLE) return;
     const bool window_changed = window != s.window;
     s.window = window;
@@ -3496,6 +3507,19 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     Target *display = find_target(s, s.display_framebuffer);
     const bool display_ready = touched_display && display != nullptr && display->color.image != VK_NULL_HANDLE;
     bool present_this_frame = false;
+    {
+        // Resume diagnosis (2026-11-18): when the frame is not presented, say why, at most once a second.
+        static auto last_report = std::chrono::steady_clock::time_point{};
+        const bool presentable = publish && display_ready && s.swapchain_extension && !s.present_lost;
+        const auto now = std::chrono::steady_clock::now();
+        if (!presentable && now - last_report > std::chrono::seconds(1)) {
+            last_report = now;
+            std::cerr << "[vulkan] no present: publish=" << publish << " display_ready=" << display_ready
+                      << " touched_display=" << touched_display << " swapchain_ext=" << s.swapchain_extension
+                      << " present_lost=" << s.present_lost << " swapchain=" << (s.swapchain != VK_NULL_HANDLE)
+                      << " window=" << s.window << '\n';
+        }
+    }
     if (publish && display_ready && s.swapchain_extension && !s.present_lost) {
         if (display->color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             transition_image(s.command, display->color.image, display->color.layout,
