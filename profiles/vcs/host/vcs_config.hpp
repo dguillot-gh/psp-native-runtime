@@ -172,6 +172,10 @@ struct WidescreenConfiguration {
     // 0/0 means "auto": derive the ratio from the presentation surface.
     std::uint32_t aspect_x{0u};
     std::uint32_t aspect_y{0u};
+    // Widen the 3D view in the renderer (Hor+: the projection's x row is divided by the widescreen factor as
+    // the game loads it). For games without their own widescreen patch (BBS). GTA ports patch the guest
+    // camera instead and must leave this off. 2026-11-18.
+    bool generic_projection{false};
 };
 
 // Standalone ProperShaders.ini feature. Values normally supplied by the San

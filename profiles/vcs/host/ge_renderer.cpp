@@ -598,6 +598,20 @@ void update_ge_transform_state(GeTransformState &state, std::uint32_t command,
     case 0x3Fu: {
         const std::uint32_t index = state.projection_cursor & 0xFu;
         state.projection[index] = decode_float24(data);
+        // [Widescreen] GenericProjection (Hor+, 2026-11-18): clip.x = m[0]x + m[4]y + m[8]z + m[12], so dividing
+        // those four by the widescreen factor shows proportionally more width; the presenter stretches the frame
+        // to the screen, which cancels out. Objects the game culls with its own 16:9 frustum can pop in at the
+        // new edges.
+        if ((index & 3u) == 0u) {
+            static const float inverse_factor = [] {
+                const VcsConfiguration &config = vcs_configuration();
+                if (!config.initialized || !config.widescreen.enabled || !config.widescreen.generic_projection)
+                    return 1.0f;
+                const float factor = widescreen_stretch_factor(config, 0u, 0u);
+                return factor > 0.0f ? 1.0f / factor : 1.0f;
+            }();
+            state.projection[index] *= inverse_factor;
+        }
         state.projection_cursor = (index + 1u) & 0xFu;
         break;
     }

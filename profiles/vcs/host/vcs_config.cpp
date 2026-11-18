@@ -501,6 +501,11 @@ void apply_widescreen_key(VcsConfiguration &config, const std::string &key,
             warning(config, line, "Widescreen.AspectRatio expects 'auto' or 'x:y' (e.g. 21:9)");
         return;
     }
+    if (key == "genericprojection") {
+        if (!parse_bool(value, config.widescreen.generic_projection))
+            warning(config, line, "Widescreen.GenericProjection expects true/false");
+        return;
+    }
     warning(config, line, "unknown [Widescreen] key '" + key + "'");
 }
 
