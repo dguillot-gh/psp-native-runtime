@@ -4390,9 +4390,11 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         return false;
     }
 
-    // Rectangle primitives are a through-mode construct. Unknown primitive families
-    // still advance the stream so malformed or future lists do not desynchronize it.
-    if (primitive > 6u || (!layout.through && primitive == 6u)) {
+    // Unknown primitive families still advance the stream so malformed or future lists do not desynchronize it.
+    // Rectangles (6) are also drawn transformed: the GE projects both corners and fills the screen-aligned box
+    // between them. BBS draws its hit sparks / flashes / particles that way; they used to be dropped here
+    // ("a through-mode construct"). 2026-11-18.
+    if (primitive > 6u) {
         if (collect_diagnostic_stats) ++stats.unsupported_primitives;
         advance_stream();
         error.clear();
@@ -5175,9 +5177,17 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
     }
     case 6u:
         for (std::size_t i = 0u; i + 1u < vertices.size(); i += 2u) {
+            Vertex a = vertices[i];
+            Vertex b = vertices[i + 1u];
+            if (!layout.through) {
+                // Transformed sprite: both corners must be in front of the camera; then project them to the screen
+                // like a point (the box may be partly off screen: the scissor trims it).
+                if (!std::isfinite(a.w) || !std::isfinite(b.w) || a.w <= 0.0f || b.w <= 0.0f) continue;
+                if (!viewport_transform(a, commands) || !viewport_transform(b, commands)) continue;
+            }
             if (gpu_backend_enabled)
-                accumulate_gpu_rectangle(gpu_draw, vertices[i], vertices[i + 1u]);
-            rasterize_rectangle(memory, commands, setup, vertices[i], vertices[i + 1u], stats);
+                accumulate_gpu_rectangle(gpu_draw, a, b);
+            rasterize_rectangle(memory, commands, setup, a, b, stats);
             if (collect_diagnostic_stats) ++stats.rectangles;
         }
         break;

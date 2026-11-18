@@ -921,6 +921,8 @@ DrawUniforms make_uniforms(const Batch &batch, std::uint32_t logical_width, std:
     constants.pixel0[3] = (draw.fog_color & 0x00FFFFFFu) |
                           (static_cast<std::uint32_t>(draw.fog_enabled ? 0xFFu : 0u) << 24u);
     constants.pixel1[0] = draw.framebuffer_format & 3u;
+    // 2*SRC_ALPHA source factor: premultiplied in the shader, blended with ONE (see generic_blend).
+    constants.pixel1[1] = (draw.blend_enabled && !draw.clear_mode && (draw.blend_source_factor & 0xFu) == 6u) ? 2u : 0u;
     return constants;
 }
 
@@ -943,6 +945,75 @@ std::size_t blend_variant(const GeGpuDrawDescriptor &draw) noexcept {
     if (eq == 0u && src == 2u && dst == 10u &&
         (draw.blend_fix_dest & 0x00FFFFFFu) == 0x00FFFFFFu) return 5u;
     return 0u;
+}
+
+// General PSP blending (2026-11-18). blend_variant() names the five setups the LCS backend special-cased; every
+// other enabled blend used to be drawn with blending OFF, so BBS's hit effects, glows, swing trails and shadow pass
+// came out as opaque shapes and black boxes. generic_blend() translates any GE equation + factors instead.
+// GE: equation 0 ADD, 1 SUB (src-dst), 2 REVSUB (dst-src), 3 MIN, 4 MAX, 5 ABS(src-dst) (here: MAX).
+// Source factor A: 0 DST_COLOR, 1 1-DST_COLOR, 2 SRC_A, 3 1-SRC_A, 4 DST_A, 5 1-DST_A, 6 2SRC_A, 7 1-2SRC_A,
+// 8 2DST_A, 9 1-2DST_A, 10 FIX(A). Dest factor B: 0 SRC_COLOR, 1 1-SRC_COLOR, 2..9 as A, 10 FIX(B).
+// The doubled factors (6-9) have no Vulkan equivalent and are approximated by the single ones.
+struct GenericBlend {
+    bool enabled{};
+    VkBlendOp op{VK_BLEND_OP_ADD};
+    VkBlendFactor src{VK_BLEND_FACTOR_ONE};
+    VkBlendFactor dst{VK_BLEND_FACTOR_ZERO};
+    bool uses_constant{};
+    std::uint32_t constant{};   // 0xBBGGRR
+    std::uint32_t key{};        // pipeline-key bits (0 when not generic)
+};
+
+VkBlendFactor alpha_factor(std::uint32_t f) noexcept {
+    switch (f) {
+    case 2u: case 6u: return VK_BLEND_FACTOR_SRC_ALPHA;
+    case 3u: case 7u: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case 4u: case 8u: return VK_BLEND_FACTOR_DST_ALPHA;
+    case 5u: case 9u: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    default: return VK_BLEND_FACTOR_ONE;
+    }
+}
+
+GenericBlend generic_blend(const GeGpuDrawDescriptor &draw) noexcept {
+    GenericBlend g{};
+    if (!draw.blend_enabled || draw.clear_mode || blend_variant(draw) != 0u) return g;
+    g.enabled = true;
+    const std::uint32_t eq = draw.blend_equation & 7u;
+    const std::uint32_t a = draw.blend_source_factor & 0xFu;
+    const std::uint32_t b = draw.blend_dest_factor & 0xFu;
+    const std::uint32_t fa = draw.blend_fix_source & 0x00FFFFFFu;
+    const std::uint32_t fb = draw.blend_fix_dest & 0x00FFFFFFu;
+    switch (eq) {
+    case 1u: g.op = VK_BLEND_OP_SUBTRACT; break;
+    case 2u: g.op = VK_BLEND_OP_REVERSE_SUBTRACT; break;
+    case 3u: g.op = VK_BLEND_OP_MIN; break;
+    case 4u: case 5u: g.op = VK_BLEND_OP_MAX; break;
+    default: g.op = VK_BLEND_OP_ADD; break;
+    }
+    // FIX colours: all-zero / all-one become ZERO / ONE; others use the blend constant (one per draw: when both
+    // sides need it and are complements, dst uses 1-constant; otherwise the source's colour wins).
+    std::uint32_t src_class = 0u, dst_class = 0u;   // for the key: 0 n/a, 1 zero, 2 one, 3 const, 4 1-const
+    if (a == 0u) g.src = VK_BLEND_FACTOR_DST_COLOR;
+    else if (a == 1u) g.src = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    else if (a == 10u) {
+        if (fa == 0u) { g.src = VK_BLEND_FACTOR_ZERO; src_class = 1u; }
+        else if (fa == 0x00FFFFFFu) { g.src = VK_BLEND_FACTOR_ONE; src_class = 2u; }
+        else { g.src = VK_BLEND_FACTOR_CONSTANT_COLOR; g.uses_constant = true; g.constant = fa; src_class = 3u; }
+    } else if (a == 6u) g.src = VK_BLEND_FACTOR_ONE;   // 2*SRC_ALPHA: the shader multiplied rgb by 2a
+    else g.src = alpha_factor(a);
+    if (b == 0u) g.dst = VK_BLEND_FACTOR_SRC_COLOR;
+    else if (b == 1u) g.dst = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    else if (b == 10u) {
+        if (fb == 0u) { g.dst = VK_BLEND_FACTOR_ZERO; dst_class = 1u; }
+        else if (fb == 0x00FFFFFFu) { g.dst = VK_BLEND_FACTOR_ONE; dst_class = 2u; }
+        else if (!g.uses_constant) {
+            g.dst = VK_BLEND_FACTOR_CONSTANT_COLOR; g.uses_constant = true; g.constant = fb; dst_class = 3u;
+        } else {
+            g.dst = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; dst_class = 4u;   // best effort
+        }
+    } else g.dst = alpha_factor(b);
+    g.key = 1u | (eq << 1u) | (a << 4u) | (b << 8u) | (src_class << 12u) | (dst_class << 15u);
+    return g;
 }
 
 VkColorComponentFlags color_write_mask(const GeGpuDrawDescriptor &draw) noexcept {
@@ -977,6 +1048,7 @@ std::uint64_t pipeline_key(const GeGpuDrawDescriptor &draw, bool strip, bool cul
     key |= static_cast<std::uint64_t>(strip ? 1u : 0u) << 16u;
     key |= static_cast<std::uint64_t>(cull ? 1u : 0u) << 17u;
     key |= static_cast<std::uint64_t>(ccw ? 1u : 0u) << 18u;
+    key |= static_cast<std::uint64_t>(generic_blend(draw).key) << 24u;   // 18 bits
     return key;
 }
 
@@ -1052,6 +1124,16 @@ VkPipeline pipeline_for(VulkanState &s, const GeGpuDrawDescriptor &draw, bool st
     } else if (variant == 4u) {
         blend.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
         blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    }
+    if (const GenericBlend g = generic_blend(draw); g.enabled) {
+        blend.blendEnable = VK_TRUE;
+        blend.colorBlendOp = g.op;
+        blend.srcColorBlendFactor = g.src;
+        blend.dstColorBlendFactor = g.dst;
+        // The PSP's framebuffer alpha holds stencil and is not blended: keep the source alpha.
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
     }
     VkPipelineColorBlendStateCreateInfo blending{};
     blending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -3383,7 +3465,14 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         scissor.extent.height = static_cast<std::uint32_t>(bottom - scissor.offset.y);
         vkCmdSetScissor(s.command, 0u, 1u, &scissor);
         float blend_constants[4]{};
-        if (blend_variant(batch.draw) == 4u) {
+        const GenericBlend generic = generic_blend(batch.draw);
+        if (generic.uses_constant) {
+            const std::uint32_t fix = generic.constant;
+            blend_constants[0] = static_cast<float>(fix & 0xFFu) / 255.0f;
+            blend_constants[1] = static_cast<float>((fix >> 8u) & 0xFFu) / 255.0f;
+            blend_constants[2] = static_cast<float>((fix >> 16u) & 0xFFu) / 255.0f;
+            blend_constants[3] = 1.0f;
+        } else if (blend_variant(batch.draw) == 4u) {
             const std::uint32_t fix = batch.draw.blend_fix_source & 0x00FFFFFFu;
             blend_constants[0] = static_cast<float>(fix & 0xFFu) / 255.0f;
             blend_constants[1] = static_cast<float>((fix >> 8u) & 0xFFu) / 255.0f;

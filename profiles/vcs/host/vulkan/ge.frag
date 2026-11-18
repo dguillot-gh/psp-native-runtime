@@ -113,5 +113,8 @@ void main() {
         uint mask = alphaControl.w;
         if (!alphaPass(alphaControl.y, a & mask, alphaControl.z & mask)) discard;
     }
+    // PSP blend source factor 2*SRC_ALPHA (BBS hit sparks / glows): Vulkan has no doubled factor, so the shader
+    // premultiplies here and the pipeline blends with source factor ONE (pixel1.y == 2). 2026-11-18.
+    if (u.pixel1.y == 2u) color.rgb *= 2.0 * color.a;
     outColor = quantizeFramebuffer(color, u.pixel1.x);
 }
