@@ -3500,7 +3500,13 @@ GeGpuDrawDescriptor gpu_effective_draw_descriptor(GeGpuDrawDescriptor draw) noex
     draw.blend_enabled = false;
     draw.alpha_test_enabled = false;
     draw.fog_enabled = false;
-    draw.depth_test_enabled = false;
+    // A clear writes depth when its depth flag is set, whatever the depth test says. Vulkan never writes depth with
+    // the test disabled (depthWriteEnable only applies when depthTestEnable is VK_TRUE), so a depth clear keeps the
+    // test on with ALWAYS. Before this, depth-only clears did nothing on the GPU: BBS clears depth to 40, masks the
+    // used-up HP with z=60 and draws its HP ring at z=50 with GEQUAL, so the ring failed against the scene's depth
+    // and never showed (2026-11-20).
+    draw.depth_test_enabled = draw.clear_depth;
+    draw.depth_function = 1u;   // ALWAYS
     draw.depth_write_enabled = draw.clear_depth;
     // PSP write-mask bytes use 0 for writable and 0xFF for fully masked.
     draw.color_write_mask =
@@ -4342,6 +4348,48 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 if (log_this) std::fputs(line, stderr);
                 if (capture_left != 0u && capture_file != nullptr) {
                     std::fputs(line, capture_file);
+                    // Depth/alpha details and the vertex range (2026-11-20, BBS HP-ring hunt): depth function,
+                    // alpha test word, and min/max x, y, z of up to 64 vertices of a non-indexed 16-bit draw.
+                    if (layout.index_type == 0u && layout.position_type == 2u && layout.morph_count == 1u) {
+                        int x0 = 1 << 30, x1 = -(1 << 30), y0 = x0, y1 = x1, z0 = x0, z1 = x1;
+                        const std::uint32_t nv = std::min<std::uint32_t>(count, 64u);
+                        for (std::uint32_t i = 0; i < nv; ++i) {
+                            const std::uint32_t a = vertex_address + i * layout.stride + layout.position_offset;
+                            if (!memory.contains(a, 6u)) break;
+                            const int x = static_cast<std::int16_t>(memory.aot_load16(a));
+                            const int y = static_cast<std::int16_t>(memory.aot_load16(a + 2u));
+                            const int z = layout.through ? static_cast<int>(memory.aot_load16(a + 4u))
+                                                         : static_cast<std::int16_t>(memory.aot_load16(a + 4u));
+                            x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+                            z0 = std::min(z0, z); z1 = std::max(z1, z);
+                        }
+                        std::fprintf(capture_file, "[zv] zfunc=%u atst=%06X x=%d..%d y=%d..%d z=%d..%d\n",
+                                     data24(commands[0xDEu]) & 7u, data24(commands[0xDBu]), x0, x1, y0, y1, z0, z1);
+                    } else {
+                        std::fprintf(capture_file, "[zv] zfunc=%u atst=%06X (vtype %06X)\n",
+                                     data24(commands[0xDEu]) & 7u, data24(commands[0xDBu]), layout.type);
+                    }
+                    // Every vertex of small through-mode draws (16-bit or float positions).
+                    if (layout.through && layout.index_type == 0u && layout.morph_count == 1u && count <= 16u &&
+                        (layout.position_type == 2u || layout.position_type == 3u)) {
+                        std::fputs("[zv]  v:", capture_file);
+                        for (std::uint32_t i = 0; i < count; ++i) {
+                            const std::uint32_t a = vertex_address + i * layout.stride + layout.position_offset;
+                            if (!memory.contains(a, 12u)) break;
+                            float x, y, z;
+                            if (layout.position_type == 2u) {
+                                x = static_cast<std::int16_t>(memory.aot_load16(a));
+                                y = static_cast<std::int16_t>(memory.aot_load16(a + 2u));
+                                z = memory.aot_load16(a + 4u);
+                            } else {
+                                x = std::bit_cast<float>(memory.aot_load32(a));
+                                y = std::bit_cast<float>(memory.aot_load32(a + 4u));
+                                z = std::bit_cast<float>(memory.aot_load32(a + 8u));
+                            }
+                            std::fprintf(capture_file, " (%.1f,%.1f,%.2f)", x, y, z);
+                        }
+                        std::fputs("\n", capture_file);
+                    }
                     const std::uint64_t id = (static_cast<std::uint64_t>(gpu_draw.texture_address) << 32u) ^
                         gpu_draw.clut_address ^ (static_cast<std::uint64_t>(gpu_draw.texture_format) << 60u);
                     if (gpu_draw.texture_enabled && captured_textures.size() < 1500u &&
