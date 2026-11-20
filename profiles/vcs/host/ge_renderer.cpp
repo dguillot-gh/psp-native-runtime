@@ -667,8 +667,8 @@ struct GeRenderStatsCollectionScope {
 void record_clip_vertex(GeRenderStats &stats, const Vertex &vertex) noexcept {
     if (!g_collect_ge_render_stats) return;
     ++stats.decoded_vertices;
-    const bool finite = std::isfinite(vertex.x) && std::isfinite(vertex.y) &&
-                        std::isfinite(vertex.z) && std::isfinite(vertex.w);
+    const bool finite = finite_float(vertex.x) && finite_float(vertex.y) &&
+                        finite_float(vertex.z) && finite_float(vertex.w);
     if (!finite) {
         ++stats.nonfinite_clip_vertices;
         return;
@@ -694,7 +694,7 @@ void record_clip_vertex(GeRenderStats &stats, const Vertex &vertex) noexcept {
 }
 
 void record_screen_vertex(GeRenderStats &stats, const Vertex &vertex) noexcept {
-    if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y)) return;
+    if (!finite_float(vertex.x) || !finite_float(vertex.y)) return;
     ++stats.screen_vertices;
     const float max_abs = std::max(std::fabs(vertex.x), std::fabs(vertex.y));
     stats.max_abs_screen_coordinate = std::max(stats.max_abs_screen_coordinate, max_abs);
@@ -938,14 +938,14 @@ float dot(Vec3 a, Vec3 b) noexcept { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
 Vec3 normalized_or_zero(Vec3 value) noexcept {
     const float length_squared = dot(value, value);
-    if (!std::isfinite(length_squared) || length_squared <= 1.0e-30f) return {};
+    if (!finite_float(length_squared) || length_squared <= 1.0e-30f) return {};
     const float inverse_length = 1.0f / std::sqrt(length_squared);
     return value * inverse_length;
 }
 
 Vec3 normalized_or_001(Vec3 value) noexcept {
     const float length_squared = dot(value, value);
-    if (!std::isfinite(length_squared) || length_squared <= 1.0e-30f) return {0.0f, 0.0f, 1.0f};
+    if (!finite_float(length_squared) || length_squared <= 1.0e-30f) return {0.0f, 0.0f, 1.0f};
     const float inverse_length = 1.0f / std::sqrt(length_squared);
     return value * inverse_length;
 }
@@ -1245,7 +1245,7 @@ PreparedLighting prepare_lighting(bool has_vertex_color,
     const float ambient_alpha = static_cast<float>(data24(commands[0x5Du]) & 0xFFu) / 255.0f;
     state.global_ambient = rgb_command(commands[0x5Cu], ambient_alpha);
     const float exponent = decode_float24(data24(commands[0x5Bu]));
-    state.specular_exponent = (!std::isfinite(exponent) || exponent < 0.0f) ? 0.0f : exponent;
+    state.specular_exponent = (!finite_float(exponent) || exponent < 0.0f) ? 0.0f : exponent;
 
     for (std::uint32_t light = 0u; light < state.lights.size(); ++light) {
         PreparedLight &prepared = state.lights[light];
@@ -1274,9 +1274,9 @@ PreparedLighting prepare_lighting(bool has_vertex_color,
                 decode_float24(data24(commands[0x71u + light * 3u])),
             });
             prepared.cutoff = decode_float24(data24(commands[0x8Bu + light]));
-            if (!std::isfinite(prepared.cutoff)) prepared.cutoff = 0.0f;
+            if (!finite_float(prepared.cutoff)) prepared.cutoff = 0.0f;
             prepared.exponent = decode_float24(data24(commands[0x87u + light]));
-            if (!std::isfinite(prepared.exponent) || prepared.exponent < 0.0f)
+            if (!finite_float(prepared.exponent) || prepared.exponent < 0.0f)
                 prepared.exponent = 0.0f;
         }
         prepared.ambient = rgb_command(commands[0x8Fu + light * 3u]);
@@ -1318,7 +1318,7 @@ Color apply_prepared_lighting(Color input, Vec3 world_position, Vec3 world_norma
         if (light.type != 0u) {
             light_vector = light_vector - world_position;
             const float distance_squared = dot(light_vector, light_vector);
-            const float distance = std::isfinite(distance_squared) && distance_squared > 0.0f
+            const float distance = finite_float(distance_squared) && distance_squared > 0.0f
                 ? std::sqrt(distance_squared) : 0.0f;
             light_vector = normalized_or_001(light_vector);
             const float denominator = light.attenuation.x + light.attenuation.y * distance +
@@ -1329,7 +1329,7 @@ Color apply_prepared_lighting(Color input, Vec3 world_position, Vec3 world_norma
 
         if (light.type >= 2u) {
             float raw_spot = dot(light.spot_direction, light_vector);
-            if (!std::isfinite(raw_spot)) raw_spot = 0.0f;
+            if (!finite_float(raw_spot)) raw_spot = 0.0f;
             attenuation_spot *= raw_spot >= light.cutoff
                 ? std::max(0.0f, psp_light_pow(raw_spot, light.exponent)) : 0.0f;
         }
@@ -1362,8 +1362,28 @@ Color apply_prepared_lighting(Color input, Vec3 world_position, Vec3 world_norma
 
 Color apply_lighting(Color input, bool has_vertex_color, Vec3 world_position,
                      Vec3 world_normal, const std::array<std::uint32_t, 256> &commands) {
-    return apply_prepared_lighting(input, world_position, world_normal,
-                                   prepare_lighting(has_vertex_color, commands));
+    // Called per vertex by the CPU vertex path: rebuilding the lights each time was ~2% of BBS's game thread on the
+    // phone (2026-11-20). prepare_lighting reads only 0x17-0x1B and 0x53-0x9A, so reuse its result while those
+    // words (and has_vertex_color) are unchanged. Same result, bit for bit.
+    struct Cache {
+        bool valid{};
+        bool has_vertex_color{};
+        std::array<std::uint32_t, 5> enables{};
+        std::array<std::uint32_t, 0x9Bu - 0x53u> lights{};
+        PreparedLighting prepared{};
+    };
+    static thread_local Cache cache;
+    const bool same = cache.valid && cache.has_vertex_color == has_vertex_color &&
+        std::memcmp(cache.enables.data(), &commands[0x17u], sizeof cache.enables) == 0 &&
+        std::memcmp(cache.lights.data(), &commands[0x53u], sizeof cache.lights) == 0;
+    if (!same) {
+        cache.prepared = prepare_lighting(has_vertex_color, commands);
+        cache.has_vertex_color = has_vertex_color;
+        std::memcpy(cache.enables.data(), &commands[0x17u], sizeof cache.enables);
+        std::memcpy(cache.lights.data(), &commands[0x53u], sizeof cache.lights);
+        cache.valid = true;
+    }
+    return apply_prepared_lighting(input, world_position, world_normal, cache.prepared);
 }
 
 // Stage 45.5: collapse the complete PSP lighting equation into
@@ -1530,7 +1550,7 @@ bool decode_vertex(const psprecomp::GuestMemory &memory, std::uint32_t address,
         const float fog_end = decode_float24(data24(commands[0xCDu]));
         const float fog_slope = decode_float24(data24(commands[0xCEu]));
         const float fog = (view.z + fog_end) * fog_slope;
-        vertex.fog_factor = std::isfinite(fog) ? std::clamp(fog, 0.0f, 1.0f) : 1.0f;
+        vertex.fog_factor = finite_float(fog) ? std::clamp(fog, 0.0f, 1.0f) : 1.0f;
     } else {
         vertex.fog_factor = 1.0f;
     }
@@ -1636,7 +1656,7 @@ bool decode_vertex_0115_fast(const psprecomp::GuestMemory &memory, std::uint32_t
         const float fog_end = decode_float24(data24(commands[0xCDu]));
         const float fog_slope = decode_float24(data24(commands[0xCEu]));
         const float fog = (view.z + fog_end) * fog_slope;
-        vertex.fog_factor = std::isfinite(fog) ? std::clamp(fog, 0.0f, 1.0f) : 1.0f;
+        vertex.fog_factor = finite_float(fog) ? std::clamp(fog, 0.0f, 1.0f) : 1.0f;
     } else {
         vertex.fog_factor = 1.0f;
     }
@@ -3250,7 +3270,7 @@ void clip_triangle(const Vertex &a, const Vertex &b, const Vertex &c,
 }
 
 bool viewport_transform(Vertex &vertex, const std::array<std::uint32_t, 256> &commands) noexcept {
-    if (!std::isfinite(vertex.w) || std::fabs(vertex.w) < 1.0e-12f) return false;
+    if (!finite_float(vertex.w) || std::fabs(vertex.w) < 1.0e-12f) return false;
     const float inv_w = 1.0f / vertex.w;
     const float scale_x = decode_float24(data24(commands[0x42u]));
     const float scale_y = decode_float24(data24(commands[0x43u]));
@@ -3266,11 +3286,11 @@ bool viewport_transform(Vertex &vertex, const std::array<std::uint32_t, 256> &co
     vertex.y = vertex.y * inv_w * scale_y + center_y - offset_y;
     vertex.z = vertex.z * inv_w * scale_z + center_z;
     vertex.inv_w = inv_w;
-    return std::isfinite(vertex.x) && std::isfinite(vertex.y) && std::isfinite(vertex.z);
+    return finite_float(vertex.x) && finite_float(vertex.y) && finite_float(vertex.z);
 }
 
 bool point_inside_clip(const Vertex &vertex, bool depth_clip_enabled) noexcept {
-    if (!std::isfinite(vertex.w) || vertex.w <= 0.0f) return false;
+    if (!finite_float(vertex.w) || vertex.w <= 0.0f) return false;
     const std::uint32_t plane_count = depth_clip_enabled ? 6u : 4u;
     for (std::uint32_t plane = 0u; plane < plane_count; ++plane)
         if (clip_distance(vertex, plane) < 0.0f) return false;
@@ -3595,7 +3615,7 @@ void accumulate_gpu_rectangle(const GeGpuDrawDescriptor &draw,
     const std::uint32_t fog = pack_gpu_fog_control(effective_draw);
     const auto make = [&](float x, float y, float z, float u, float v,
                           float q, float fog_factor) {
-        if (!std::isfinite(q) || std::fabs(q) < 1.0e-20f) q = 1.0f;
+        if (!finite_float(q) || std::fabs(q) < 1.0e-20f) q = 1.0f;
         return GeGpuVertex{x, y, z, 1.0f, packed, u, v,
                            alpha, 0u, effective_draw.texture_env, fog_factor, fog, q};
     };
@@ -3619,7 +3639,7 @@ bool prepare_screen_triangle(const std::array<std::uint32_t, 256> &commands,
     record_screen_vertex(stats, b);
     record_screen_vertex(stats, c);
     const float area = edge_function(a, b, c.x, c.y);
-    if (!std::isfinite(area) || std::fabs(area) < 1.0e-8f) return false;
+    if (!finite_float(area) || std::fabs(area) < 1.0e-8f) return false;
 
     const bool clear_mode = (data24(commands[0xD3u]) & 1u) != 0u;
     if (!clear_mode && (data24(commands[0x1Du]) & 1u) != 0u) {
@@ -3677,7 +3697,7 @@ bool prepare_gpu_only_screen_triangle(const std::array<std::uint32_t, 256> &comm
     record_screen_vertex(stats, b);
     record_screen_vertex(stats, c);
     const float area = edge_function(a, b, c.x, c.y);
-    if (!std::isfinite(area) || std::fabs(area) < 1.0e-8f || !setup.valid) return false;
+    if (!finite_float(area) || std::fabs(area) < 1.0e-8f || !setup.valid) return false;
     const bool clear_mode = (data24(commands[0xD3u]) & 1u) != 0u;
     if (!clear_mode && (data24(commands[0x1Du]) & 1u) != 0u) {
         const bool counter_clockwise = area < 0.0f;
@@ -3902,7 +3922,7 @@ void rasterize_point(psprecomp::GuestMemory &memory,
     }
     record_screen_vertex(stats, vertex);
     const bool texture_enabled = (data24(commands[0x1Eu]) & 1u) != 0u && (data24(commands[0xD3u]) & 1u) == 0u;
-    if (texture_enabled && (!std::isfinite(vertex.q) || std::fabs(vertex.q) < 1.0e-20f)) return;
+    if (texture_enabled && (!finite_float(vertex.q) || std::fabs(vertex.q) < 1.0e-20f)) return;
     const float q = texture_enabled ? vertex.q : 1.0f;
     write_fragment(memory, commands, setup, static_cast<std::int32_t>(std::floor(vertex.x)),
                    static_cast<std::int32_t>(std::floor(vertex.y)), vertex.z,
@@ -3944,7 +3964,7 @@ void rasterize_line(psprecomp::GuestMemory &memory,
         const float texture_denominator = line_texture_enabled
             ? one_minus_t * a.q * a.inv_w + t * b.q * b.inv_w
             : denominator;
-        if (!std::isfinite(texture_denominator) || std::fabs(texture_denominator) < 1.0e-20f) continue;
+        if (!finite_float(texture_denominator) || std::fabs(texture_denominator) < 1.0e-20f) continue;
         const float u = (one_minus_t * a.u * a.inv_w + t * b.u * b.inv_w) / texture_denominator;
         const float v = (one_minus_t * a.v * a.inv_w + t * b.v * b.inv_w) / texture_denominator;
         const Color color = line_flat_shading ? b.color : lerp_color(a.color, b.color, t);
@@ -5266,7 +5286,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             if (!layout.through) {
                 // Transformed sprite: both corners must be in front of the camera; then project them to the screen
                 // like a point (the box may be partly off screen: the scissor trims it).
-                if (!std::isfinite(a.w) || !std::isfinite(b.w) || a.w <= 0.0f || b.w <= 0.0f) continue;
+                if (!finite_float(a.w) || !finite_float(b.w) || a.w <= 0.0f || b.w <= 0.0f) continue;
                 if (!viewport_transform(a, commands) || !viewport_transform(b, commands)) continue;
             }
             if (gpu_backend_enabled)

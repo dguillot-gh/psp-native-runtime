@@ -319,11 +319,19 @@ std::uint8_t GuestMemory::load8(std::uint32_t address) const {
     const auto r = resolve(address, 1u);
     return region_bytes(r.region)[r.offset];
 }
+// load16/load32 (2026-11-20): a whole access inside main RAM reads it directly, like aot_load16/32 (the byte loop
+// below resolved the address four times; host code such as the GE list reader spent ~4% of BBS's game thread
+// there). Anything not wholly inside main RAM (EDRAM, scratchpad, the RAM edges) keeps the byte path; values are
+// unchanged either way.
 std::uint16_t GuestMemory::load16(std::uint32_t address) const {
+    const std::uint32_t ram = ram_offset_of(address);
+    if (ram <= ram_limit16_) return read_le16(ram_data_ + ram);
     return static_cast<std::uint16_t>(load8(address)) |
            static_cast<std::uint16_t>(static_cast<std::uint16_t>(load8(address + 1u)) << 8u);
 }
 std::uint32_t GuestMemory::load32(std::uint32_t address) const {
+    const std::uint32_t ram = ram_offset_of(address);
+    if (ram <= ram_limit32_) return read_le32(ram_data_ + ram);
     return static_cast<std::uint32_t>(load8(address)) |
            (static_cast<std::uint32_t>(load8(address + 1u)) << 8u) |
            (static_cast<std::uint32_t>(load8(address + 2u)) << 16u) |
