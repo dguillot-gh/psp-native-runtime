@@ -7,6 +7,7 @@
 
 #include "psprecomp/common.hpp"
 
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -4541,6 +4542,36 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             info.clut_address = gpu_draw.clut_address;
             const std::uint32_t clut_load = data24(commands[0xC4u]);
             info.clut_load_bytes = (clut_load & 0x7Fu) == 0x40u ? 0x40u * 32u : (clut_load & 0x3Fu) * 32u;
+            // PPSSPP's maxSeenV (UpdateMaxSeenV): for 512-tall textures, the first through-mode draw fixes how many
+            // rows are hashed (its highest V, at least 272); a later taller draw, or any 3D draw, means all 512.
+            if (info.height_log2 >= 9u) {
+                static std::unordered_map<std::uint32_t, std::uint32_t> max_seen_v;
+                std::uint32_t &seen = max_seen_v[info.address];
+                if (layout.through && layout.tc_type != 0u) {
+                    std::uint32_t draw_max = 0u, vertices = count;
+                    if (isize != 0u) {
+                        vertices = 0u;
+                        for (std::uint32_t i = 0u; i < count; ++i) {
+                            const std::uint32_t a = index_address + i * isize;
+                            const std::uint32_t idx = isize == 1u ? memory.aot_load8(a)
+                                                    : isize == 2u ? memory.aot_load16(a) : memory.aot_load32(a);
+                            vertices = std::max(vertices, idx + 1u);
+                        }
+                    }
+                    for (std::uint32_t i = 0u; i < vertices && i < 65536u; ++i) {
+                        const std::uint32_t a = vertex_address + i * layout.stride + layout.tc_offset;
+                        if (!memory.contains(a, 8u)) break;
+                        float u = 0.0f, v = 0.0f;
+                        read_texcoord(memory, a, layout.tc_type, true, u, v);
+                        if (v > 0.0f) draw_max = std::max(draw_max, static_cast<std::uint32_t>(std::min(v, 512.0f)));
+                    }
+                    if (seen == 0u && draw_max > 0u) seen = std::max(272u, draw_max);
+                    else if (draw_max > seen) seen = 512u;
+                } else {
+                    seen = 512u;
+                }
+                info.max_seen_v = seen;
+            }
             const auto replacement = texrepl::lookup(info, [&memory](std::uint32_t address, std::size_t length) {
                 return static_cast<const std::uint8_t *>(memory.raw_pointer(address, length));
             });

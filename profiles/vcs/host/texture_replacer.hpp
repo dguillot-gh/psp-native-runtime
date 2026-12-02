@@ -40,6 +40,9 @@ struct TextureInfo {
     std::uint32_t clut_format_word{}; // full 0xC5 command word (opcode in the top byte)
     std::uint32_t clut_address{};
     std::uint32_t clut_load_bytes{};  // bytes of the last CLUT load (cmd 0xC4)
+    // PPSSPP's maxSeenV for 512-tall textures: the highest V the texture was drawn with (through mode, at least
+    // 272), or 512 when unknown. 0 = not tracked. A 512-tall texture is hashed only down to this row.
+    std::uint32_t max_seen_v{};
 };
 
 // Start-up: the pack folder. Loads <directory>/textures.ini if it exists. Safe to call again.

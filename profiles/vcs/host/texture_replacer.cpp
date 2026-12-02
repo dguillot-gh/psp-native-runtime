@@ -8,6 +8,7 @@
 #include "../../../third_party/stb/stb_image.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -193,7 +194,9 @@ std::uint32_t texture_hash(const State &s, const TextureInfo &info, const GuestR
         h = range->second.second;
         ranged = true;
     }
-    // PPSSPP also shrinks 512-tall textures to the highest V seen; we don't track that (see HANDOFF.md).
+    // PPSSPP shrinks 512-tall textures to the highest V seen (ge_renderer.cpp tracks it; 2026-12-01, Persona 2's
+    // title-screen portrait).
+    if (!ranged && h == 512u && info.max_seen_v != 0u && info.max_seen_v < 512u) h = info.max_seen_v;
     float reduce = 1.0f;
     if (s.reduce) {
         const auto found = s.reduce_ranges.find((w << 16u) | h);
@@ -250,6 +253,13 @@ std::shared_ptr<const Image> load_image(State &s, const std::string &file, std::
         image = std::make_shared<Image>();
         // A [hashranges] texture's file covers only used_w x used_h of the texture: put it in the top-left of a
         // canvas scaled like the whole texture so the game's UVs (normalised by tex_w x tex_h) still line up.
+        // A file whose shape matches the whole texture covers all of it, even when fewer rows were hashed
+        // (PPSSPP's maxSeenV; Persona 2 EP's title portrait is a 1280x2560 file for a 256x512 texture hashed
+        // over 272 rows, 2026-12-01).
+        if (used_h < tex_h && used_w != 0u) {
+            const double scale = static_cast<double>(w) / used_w;
+            if (std::abs(h - tex_h * scale) < std::abs(h - used_h * scale)) { used_h = tex_h; used_w = tex_w; }
+        }
         const double sx = static_cast<double>(w) / used_w, sy = static_cast<double>(h) / used_h;
         image->width = std::max<std::uint32_t>(static_cast<std::uint32_t>(w),
                                                static_cast<std::uint32_t>(tex_w * sx + 0.5));
