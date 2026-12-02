@@ -41,6 +41,10 @@ std::uint64_t virtual_time_us();
 // Keeps the virtual clock from running ahead of real time (the host thread
 // sleeps the difference). Off by default; BBS turns it on.
 void set_real_time_pacing(bool enabled);
+// Fast-forward (2026-12-01): with pacing on, the virtual clock runs `speed` times real time (1 = normal; the game
+// runs as fast as the device allows when it can't keep up). Safe to call from any thread.
+void set_game_speed(double speed);
+double game_speed();
 
 // Timed waits (2026-11-18, BBS movies). A waiting thread no longer pushes the clock forward by its whole wait the
 // moment it starts waiting (that summed every thread's waits: four movie threads ran at a quarter speed). Instead

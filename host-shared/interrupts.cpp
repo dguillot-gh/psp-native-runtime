@@ -6,6 +6,7 @@
 
 #include "psprecomp/common.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <cstdlib>
@@ -76,18 +77,30 @@ constexpr std::int64_t kMaxLagUs = 100'000;
 // Pacer origin (namespace scope so a save-state load can re-anchor it).
 std::chrono::steady_clock::time_point pace_origin = std::chrono::steady_clock::now();
 std::int64_t pace_forgiven_us = 0;
+// Fast-forward (2026-12-01): virtual time may run `pace_speed` times faster than real time. The pacer's line is
+// pace_base_virtual + (real time since pace_origin - forgiven) * speed; changing the speed re-anchors it there.
+std::atomic<double> pace_speed{1.0};
+std::atomic<bool> pace_reanchor{false};
+std::uint64_t pace_base_virtual = 0u;
 void pace_to_real_time() {
     using Clock = std::chrono::steady_clock;
+    if (pace_reanchor.exchange(false)) {
+        pace_origin = Clock::now();
+        pace_forgiven_us = 0;
+        pace_base_virtual = virtual_us;
+    }
+    const double speed = pace_speed.load();
     const Clock::time_point &origin = pace_origin;
     std::int64_t &forgiven_us = pace_forgiven_us;
     const std::int64_t real_us =
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin).count() - forgiven_us;
-    const std::int64_t ahead = static_cast<std::int64_t>(virtual_us) - real_us;
+    const std::int64_t ahead = static_cast<std::int64_t>(virtual_us) - static_cast<std::int64_t>(pace_base_virtual) -
+                               static_cast<std::int64_t>(static_cast<double>(real_us) * speed);
     if (ahead > 2'000) {
         perf::Scope perf_scope(perf::PaceSleep);
-        std::this_thread::sleep_for(std::chrono::microseconds(ahead));
+        std::this_thread::sleep_for(std::chrono::microseconds(static_cast<std::int64_t>(ahead / speed)));
     }
-    else if (ahead < -kMaxLagUs) forgiven_us += -ahead - kMaxLagUs;
+    else if (ahead < -kMaxLagUs) forgiven_us += static_cast<std::int64_t>((-ahead - kMaxLagUs) / speed);
 }
 
 // Moves virtual time on and appends the handlers of the alarms now due,
@@ -309,9 +322,19 @@ void serialize_interrupt_state(StateIO &io) {
     io(alarms);
     io(next_alarm_uid);
     if (io.loading()) {
-        pace_origin = std::chrono::steady_clock::now() - std::chrono::microseconds(virtual_us);
+        pace_origin = std::chrono::steady_clock::now();
         pace_forgiven_us = 0;
+        pace_base_virtual = virtual_us;
     }
 }
+
+void set_game_speed(double speed) {
+    if (!(speed >= 0.25 && speed <= 16.0)) speed = 1.0;
+    if (speed == pace_speed.load()) return;
+    pace_speed.store(speed);
+    pace_reanchor.store(true);   // the game thread re-anchors the pacer on its next step
+}
+
+double game_speed() { return pace_speed.load(); }
 
 } // namespace psphost

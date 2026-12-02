@@ -4,6 +4,7 @@
 #include "vcs_project2dfx.hpp"
 #include "vcs_fps_overlay.hpp"
 #include "texture_replacer.hpp"
+#include "texture_scaler.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -4613,6 +4614,29 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 break;
             }
             offset += bytes;
+        }
+        // PSPRECOMP_TEXTURE_SCALE=2..4 (2026-12-02): xBRZ-scale the base level once, when it enters the texture
+        // cache (texture_scaler.hpp). Render-target feedback stays as is; the scaled texture has no mip chain.
+        static const int texture_scale = [] {
+            const char *text = std::getenv("PSPRECOMP_TEXTURE_SCALE");
+            return text == nullptr ? 0 : std::clamp(std::atoi(text), 0, 4);
+        }();
+        if (all && texture_scale >= 2 && !framebuffer_feedback) {
+            const int w = static_cast<int>(mip_setups[0].width), h = static_cast<int>(mip_setups[0].height);
+            int scale = texture_scale;
+            while (scale >= 2 && (w * scale > 2048 || h * scale > 2048)) --scale;
+            if (scale >= 2 && w > 0 && h > 0) {
+                static thread_local std::vector<std::uint32_t> source, scaled;
+                source.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+                std::memcpy(source.data(), decoded.data(), source.size() * 4u);
+                texscale::xbrz(source.data(), w, h, scale, scaled);
+                std::vector<std::byte> out(scaled.size() * 4u);
+                std::memcpy(out.data(), scaled.data(), out.size());
+                (void)ge_gpu_backend_upload_decoded_texture_chain_packed(
+                    gpu_draw, static_cast<std::uint32_t>(w * scale), static_cast<std::uint32_t>(h * scale), 1u,
+                    std::move(out));
+                goto texture_ready;
+            }
         }
         if (all) {
             (void)ge_gpu_backend_upload_decoded_texture_chain_packed(
