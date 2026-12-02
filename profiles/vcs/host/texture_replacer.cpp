@@ -41,6 +41,13 @@ struct State {
     std::FILE *dump_file{};
     std::uint32_t clut_total_bytes{};
     std::uint32_t clut_max_bytes{};
+    // [options] hash = quick | xxh32 | xxh64 (PPSSPP; the xxh ones seeded 0xBACD7814, truncated to 32 bits), and
+    // reduceHash: hash only part of the texture data (reduceHashGlobalValue, default 0.5, or [reducehashranges]).
+    // 2026-12-01, for Persona 2's HD UI pack (xxh64 + reduceHash).
+    enum class Hash { Quick, Xxh32, Xxh64 } hash{Hash::Quick};
+    bool reduce{};
+    float reduce_global{0.5f};
+    std::unordered_map<std::uint32_t, float> reduce_ranges;   // (w << 16 | h) -> fraction
 };
 
 State &state() {
@@ -101,6 +108,11 @@ bool parse_key(const std::string &text, std::uint64_t &cachekey, std::uint32_t &
 void load_ini(State &s) {
     s.hashes.clear();
     s.hashranges.clear();
+    s.reduce_ranges.clear();
+    s.reduce = false;
+    s.reduce_global = 0.5f;
+    s.hash = State::Hash::Quick;
+    bool ignore_address = false;
     s.images.clear();
     s.loaded = false;
     std::ifstream in(s.directory + "/textures.ini");
@@ -126,7 +138,15 @@ void load_ini(State &s) {
         std::string key = trim(line.substr(0, eq));
         std::string value = trim(line.substr(eq + 1));
         if (section == "[options]") {
-            if (lower(key) == "hash") hash_mode = lower(value);
+            const std::string k = lower(key), v = lower(value);
+            if (k == "hash") hash_mode = v;
+            else if (k == "reducehash") s.reduce = v == "true" || v == "1";
+            else if (k == "ignoreaddress") ignore_address = v == "true" || v == "1";
+            else if (k == "reducehashglobalvalue") s.reduce_global = std::strtof(value.c_str(), nullptr);
+        } else if (section == "[reducehashranges]") {
+            unsigned w = 0, h = 0;
+            if (std::sscanf(key.c_str(), "%u,%u", &w, &h) != 2) continue;
+            s.reduce_ranges[(w << 16u) | h] = std::strtof(value.c_str(), nullptr);
         } else if (section == "[hashranges]") {
             unsigned addr = 0, w = 0, h = 0, nw = 0, nh = 0;
             std::string k = lower(key);
@@ -146,9 +166,14 @@ void load_ini(State &s) {
             ++hashes;
         }
     }
-    if (hash_mode != "quick")
-        std::fprintf(stderr, "[tex-repl] hash = %s is not supported (only quick)\n", hash_mode.c_str());
-    s.loaded = hash_mode == "quick" && hashes != 0u;
+    // PPSSPP ignores reduceHash unless ignoreAddress is on.
+    if (s.reduce && !ignore_address) s.reduce = false;
+    if (s.reduce_global <= 0.0f || s.reduce_global > 1.0f) s.reduce_global = 0.5f;
+    const bool known = hash_mode == "quick" || hash_mode == "xxh32" || hash_mode == "xxh64";
+    if (hash_mode == "xxh32") s.hash = State::Hash::Xxh32;
+    if (hash_mode == "xxh64") s.hash = State::Hash::Xxh64;
+    if (!known) std::fprintf(stderr, "[tex-repl] hash = %s is not supported\n", hash_mode.c_str());
+    s.loaded = known && hashes != 0u;
     std::fprintf(stderr, "[tex-repl] %s/textures.ini: %zu hashes, %zu hashranges%s\n", s.directory.c_str(),
                  hashes, ranges, s.loaded ? "" : " (not used)");
 }
@@ -169,19 +194,32 @@ std::uint32_t texture_hash(const State &s, const TextureInfo &info, const GuestR
         ranged = true;
     }
     // PPSSPP also shrinks 512-tall textures to the highest V seen; we don't track that (see HANDOFF.md).
-    if (bufw <= w) {
-        const std::size_t bytes = (static_cast<std::size_t>(bpp) * (bufw * h + (w - bufw))) / 8u;
-        const std::uint8_t *p = read(info.address, bytes);
-        return p != nullptr ? quick_hash(p, bytes, (info.address & 0xFu) == 0u) : 0u;
+    float reduce = 1.0f;
+    if (s.reduce) {
+        const auto found = s.reduce_ranges.find((w << 16u) | h);
+        reduce = found != s.reduce_ranges.end() ? found->second : s.reduce_global;
     }
-    const std::size_t line = static_cast<std::size_t>(bpp) * w / 8u;
+    const auto hash_bytes = [&s](const std::uint8_t *p, std::size_t n, std::uint32_t address) -> std::uint32_t {
+        switch (s.hash) {
+        case State::Hash::Xxh32: return xxh32(p, n, 0xBACD7814u);
+        case State::Hash::Xxh64: return static_cast<std::uint32_t>(xxh64(p, n, 0xBACD7814u));
+        default: return quick_hash(p, n, (address & 0xFu) == 0u);
+        }
+    };
+    if (bufw <= w) {
+        const auto full = static_cast<std::uint32_t>((static_cast<std::size_t>(bpp) * (bufw * h + (w - bufw))) / 8u);
+        const auto bytes = static_cast<std::uint32_t>(static_cast<float>(full) * reduce);
+        const std::uint8_t *p = read(info.address, bytes);
+        return p != nullptr ? hash_bytes(p, bytes, info.address) : 0u;
+    }
+    const auto line = static_cast<std::uint32_t>(static_cast<float>(bpp * w / 8u) * reduce);
     const std::size_t stride = static_cast<std::size_t>(bpp) * bufw / 8u;
     std::uint32_t result = 0u;
     for (std::uint32_t y = 0; y < h; ++y) {
         const std::uint32_t row = info.address + static_cast<std::uint32_t>(stride * y);
         const std::uint8_t *p = read(row, line);
         if (p == nullptr) return 0u;
-        result = (result * 11u) ^ quick_hash(p, line, (row & 0xFu) == 0u);
+        result = (result * 11u) ^ hash_bytes(p, line, row);
     }
     return result;
 }
@@ -327,6 +365,53 @@ std::uint32_t xxh32(const std::uint8_t *p, std::size_t len, std::uint32_t seed) 
         ++p;
     }
     h ^= h >> 15; h *= P2; h ^= h >> 13; h *= P3; h ^= h >> 16;
+    return h;
+}
+
+std::uint64_t xxh64(const std::uint8_t *p, std::size_t len, std::uint64_t seed) noexcept {
+    constexpr std::uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, P3 = 0x165667B19E3779F9ull,
+                            P4 = 0x85EBCA77C2B2AE63ull, P5 = 0x27D4EB2F165667C5ull;
+    const auto rotl64 = [](std::uint64_t x, int r) { return (x << r) | (x >> (64 - r)); };
+    const auto read64 = [](const std::uint8_t *q) {
+        std::uint64_t v = 0;
+        for (int i = 7; i >= 0; --i) v = (v << 8) | q[i];
+        return v;
+    };
+    const auto round = [&](std::uint64_t acc, std::uint64_t input) { return rotl64(acc + input * P2, 31) * P1; };
+    const auto merge = [&](std::uint64_t acc, std::uint64_t val) { return (acc ^ round(0, val)) * P1 + P4; };
+    const std::uint8_t *end = p + len;
+    std::uint64_t h;
+    if (len >= 32u) {
+        std::uint64_t v1 = seed + P1 + P2, v2 = seed + P2, v3 = seed, v4 = seed - P1;
+        const std::uint8_t *limit = end - 32;
+        do {
+            v1 = round(v1, read64(p)); p += 8;
+            v2 = round(v2, read64(p)); p += 8;
+            v3 = round(v3, read64(p)); p += 8;
+            v4 = round(v4, read64(p)); p += 8;
+        } while (p <= limit);
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
+        h = merge(h, v1); h = merge(h, v2); h = merge(h, v3); h = merge(h, v4);
+    } else {
+        h = seed + P5;
+    }
+    h += static_cast<std::uint64_t>(len);
+    while (p + 8 <= end) {
+        h ^= round(0, read64(p));
+        h = rotl64(h, 27) * P1 + P4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h ^= static_cast<std::uint64_t>(read_le32(p)) * P1;
+        h = rotl64(h, 23) * P2 + P3;
+        p += 4;
+    }
+    while (p < end) {
+        h ^= (*p) * P5;
+        h = rotl64(h, 11) * P1;
+        ++p;
+    }
+    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
     return h;
 }
 

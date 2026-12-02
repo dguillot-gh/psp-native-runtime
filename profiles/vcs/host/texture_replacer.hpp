@@ -60,5 +60,6 @@ void note_clut_load(std::uint32_t bytes) noexcept;
 // Exposed for tests.
 [[nodiscard]] std::uint32_t quick_hash(const std::uint8_t *data, std::size_t size, bool aligned16) noexcept;
 [[nodiscard]] std::uint32_t xxh32(const std::uint8_t *data, std::size_t size, std::uint32_t seed) noexcept;
+[[nodiscard]] std::uint64_t xxh64(const std::uint8_t *data, std::size_t size, std::uint64_t seed) noexcept;
 
 } // namespace texrepl

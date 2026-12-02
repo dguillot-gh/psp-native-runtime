@@ -919,7 +919,10 @@ void emit_target(std::ostringstream &body, std::uint32_t target,
                  std::uint32_t unit_span_bytes = 0u,
                  const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids = nullptr,
                  const std::set<std::uint32_t> *import_stubs = nullptr) {
-    if (labels.contains(target)) {
+    // An import stub can sit right after a function's last instruction and so become a local label of the same
+    // unit (Persona 2's InterruptManager stubs follow its vblank-handler wrapper): a goto there would run the raw
+    // stub (jr ra) and skip the HLE. Imports are always dispatcher boundaries (2026-12-01).
+    if (labels.contains(target) && !(import_stubs != nullptr && import_stubs->contains(target))) {
         body << indent << "goto L_" << psprecomp::hex32(target).substr(2) << ";\n";
         return;
     }
@@ -1120,7 +1123,8 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                     body << emit_regular(slot, pc + 4u);
                     if (decoded.kind == psprecomp::OpcodeKind::J) {
                         emit_target(body, target, function.entry_labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs);
-                    } else if (function.entry_labels.contains(target)) {
+                    } else if (function.entry_labels.contains(target) &&
+                               !(function.import_stubs != nullptr && function.import_stubs->contains(target))) {
                         // Fixed same-unit JAL: the destination is already a C++
                         // label. Going through ctx.pc + LOCAL_DISPATCH needlessly
                         // re-decodes a dense entry id and burns the local-transfer
